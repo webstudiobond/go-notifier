@@ -192,6 +192,7 @@ func TestMain(t *testing.T) {
 			setup: func(t *testing.T) {
 				mDir, oDir := setupAllSecrets(t)
 				setupEnvDirs(t, mDir, oDir)
+				t.Setenv("NOTIFY_LOG_LEVEL", "debug")
 				newServer = mockServerClosedFactory
 			},
 		},

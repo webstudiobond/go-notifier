@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"mime/quotedprintable"
 	"net"
@@ -87,17 +88,56 @@ func (s *SMTPSender) Name() string {
 
 // Send builds standard MIME messages with optional attachments and delivers them to the SMTP server.
 func (s *SMTPSender) Send(ctx context.Context, msg *Message, _ bool) error {
-	if len(msg.To) == 0 {
+	recipients := collectEnvelopeRecipients(msg)
+	if len(recipients) == 0 {
 		return errors.New("cannot deliver mail: recipient list is empty")
 	}
+
+	slog.Debug(
+		"dispatching smtp message",
+		"host", s.cfg.Host,
+		"port", s.cfg.Port,
+		"to_count", len(msg.To),
+		"cc_count", len(msg.CC),
+		"bcc_count", len(msg.BCC),
+		"rcpt_count", len(recipients),
+		"recipients", recipients,
+		"subject", msg.Subject,
+	)
 
 	rawMail := s.buildMIMEMessage(msg)
 	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
 
 	if s.cfg.Port == 465 {
-		return s.sendImplicitTLS(ctx, addr, rawMail, msg.To)
+		return s.sendImplicitTLS(ctx, addr, rawMail, recipients)
 	}
-	return s.sendStartTLS(ctx, addr, rawMail, msg.To)
+	return s.sendStartTLS(ctx, addr, rawMail, recipients)
+}
+
+func collectEnvelopeRecipients(msg *Message) []string {
+	total := len(msg.To) + len(msg.CC) + len(msg.BCC)
+	if total == 0 {
+		return nil
+	}
+
+	recipients := make([]string, 0, total)
+	seen := make(map[string]struct{}, total)
+
+	for _, list := range [][]string{msg.To, msg.CC, msg.BCC} {
+		for _, raw := range list {
+			addr := ExtractEmailAddress(raw)
+			if addr == "" {
+				continue
+			}
+			key := strings.ToLower(addr)
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			recipients = append(recipients, addr)
+		}
+	}
+	return recipients
 }
 
 func (s *SMTPSender) sendImplicitTLS(ctx context.Context, addr string, data []byte, recipients []string) error {
@@ -276,6 +316,46 @@ func encodeQuotedPrintable(s string) string {
 	return buf.String()
 }
 
+func sanitizeHeaderValue(val string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(val))
+}
+
+func formatHeaderAddressList(addrs []string) string {
+	cleaned := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		sanitized := sanitizeHeaderValue(addr)
+		if sanitized != "" {
+			cleaned = append(cleaned, sanitized)
+		}
+	}
+	return strings.Join(cleaned, ", ")
+}
+
+func writeAddressHeaders(sb *strings.Builder, msg *Message) {
+	toHeader := formatHeaderAddressList(msg.To)
+	if toHeader == "" {
+		toHeader = "undisclosed-recipients:;"
+	}
+	sb.WriteString("\r\nTo: ")
+	sb.WriteString(toHeader)
+
+	if ccHeader := formatHeaderAddressList(msg.CC); ccHeader != "" {
+		sb.WriteString("\r\nCc: ")
+		sb.WriteString(ccHeader)
+	}
+}
+
+func formatReplyTo(raw string) string {
+	sanitized := sanitizeHeaderValue(raw)
+	if sanitized == "" {
+		return ""
+	}
+	if parsed, err := mail.ParseAddress(sanitized); err == nil && parsed.Address != "" && parsed.Name != "" {
+		return fmt.Sprintf("%s <%s>", encodeMIMEHeader(parsed.Name), parsed.Address)
+	}
+	return sanitized
+}
+
 func (s *SMTPSender) buildMIMEMessage(msg *Message) []byte {
 	var sb strings.Builder
 
@@ -291,19 +371,18 @@ func (s *SMTPSender) buildMIMEMessage(msg *Message) []byte {
 
 	sb.WriteString("From: ")
 	sb.WriteString(fromHeader)
-	sb.WriteString("\r\nTo: ")
-	sb.WriteString(strings.Join(msg.To, ", "))
+	writeAddressHeaders(&sb, msg)
 	sb.WriteString("\r\nSubject: ")
-	sb.WriteString(encodeMIMEHeader(msg.Subject))
+	sb.WriteString(encodeMIMEHeader(sanitizeHeaderValue(msg.Subject)))
 	sb.WriteString("\r\nDate: ")
 	sb.WriteString(time.Now().Format(time.RFC1123Z))
 	sb.WriteString("\r\nMessage-ID: ")
 	sb.WriteString(s.generateMessageID())
 	sb.WriteString("\r\nMIME-Version: 1.0\r\n")
 
-	if msg.ReplyTo != "" {
+	if replyTo := formatReplyTo(msg.ReplyTo); replyTo != "" {
 		sb.WriteString("Reply-To: ")
-		sb.WriteString(msg.ReplyTo)
+		sb.WriteString(replyTo)
 		sb.WriteString("\r\n")
 	}
 

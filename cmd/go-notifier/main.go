@@ -118,7 +118,9 @@ var (
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: config.ParseLogLevel(os.Getenv("NOTIFY_LOG_LEVEL")),
+	}))
 	slog.SetDefault(logger)
 
 	if len(os.Args) > 1 && isHealthcheckArg(os.Args[1]) {
@@ -156,6 +158,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
+	slog.Info("configuration loaded", "log_level", cfg.LogLevel)
 
 	senders := make(map[string]sender.Sender)
 	if cfg.SMTPEnabled {

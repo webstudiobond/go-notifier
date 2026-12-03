@@ -227,6 +227,7 @@ func mockFailingWriteCleanCloseWriter(_ *smtp.Client) (io.WriteCloser, error) {
 type mockSMTPOptions struct {
 	serverTLSConfig *tls.Config
 	dataSink        func([]string)
+	rcptSink        func(string)
 	authErr         bool
 	mailErr         bool
 	rcptErr         bool
@@ -279,6 +280,9 @@ func handleMockMailAndAuth(conn net.Conn, line string, opts mockSMTPOptions) err
 		}
 		return writeMockLine(conn, "250 2.1.0 Ok\r\n")
 	case strings.HasPrefix(line, "RCPT TO:"):
+		if opts.rcptSink != nil {
+			opts.rcptSink(line)
+		}
 		if opts.rcptErr {
 			return writeMockLine(conn, "550 5.1.1 Recipient rejected\r\n")
 		}
@@ -1438,6 +1442,134 @@ func TestEncodeQuotedPrintable_Errors(t *testing.T) {
 			got := encodeQuotedPrintable(tt.input)
 			if got != tt.expected {
 				t.Errorf("encodeQuotedPrintable() = %q, want %q", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestSMTPSender_CC_BCC_And_ReplyTo(t *testing.T) {
+	tests := []struct {
+		msg             *Message
+		name            string
+		wantToHeader    string
+		wantCcHeader    string
+		wantReplyTo     string
+		wantRcptTo      []string
+		forbidCcHeader  bool
+		forbidBccHeader bool
+	}{
+		{
+			name: "to_cc_bcc_deduped_clean_rcpt_and_no_bcc_header",
+			msg: &Message{
+				To:       []string{"Primary User <primary@alpha.example>"},
+				CC:       []string{"   ", "Copy One <cc1@beta.example>", "primary@alpha.example"},
+				BCC:      []string{"Hidden Admin <bcc@gamma.example>", "CC1@BETA.EXAMPLE"},
+				ReplyTo:  "Поддержка <reply@delta.example>",
+				Subject:  "Form Inquiry",
+				BodyText: "Hello team",
+			},
+			wantToHeader: "To: Primary User <primary@alpha.example>",
+			wantCcHeader: "Cc: Copy One <cc1@beta.example>, primary@alpha.example",
+			wantReplyTo:  "Reply-To: =?UTF-8?b?",
+			wantRcptTo: []string{
+				"RCPT TO:<primary@alpha.example>",
+				"RCPT TO:<cc1@beta.example>",
+				"RCPT TO:<bcc@gamma.example>",
+			},
+			forbidBccHeader: true,
+		},
+		{
+			name: "bcc_only_sets_undisclosed_recipients",
+			msg: &Message{
+				BCC:      []string{"secret@epsilon.example"},
+				ReplyTo:  "plain-reply@zeta.example",
+				Subject:  "BCC Only",
+				BodyText: "Secret copy",
+			},
+			wantToHeader:    "To: undisclosed-recipients:;",
+			wantReplyTo:     "Reply-To: plain-reply@zeta.example",
+			wantRcptTo:      []string{"RCPT TO:<secret@epsilon.example>"},
+			forbidCcHeader:  true,
+			forbidBccHeader: true,
+		},
+	}
+
+	tlsCert, certPool := generateTestCertificate(t)
+	sharedTestCertPool = certPool
+
+	serverTLSConfig := &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS12,
+	}
+
+	origTLSConfig := newTLSConfig
+	defer func() { newTLSConfig = origTLSConfig }()
+	newTLSConfig = mockTestTLSConfig
+
+	origDial := smtpDialContext
+	defer func() { smtpDialContext = origDial }()
+	smtpDialContext = mockPipeDialContext
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var rcpts []string
+			var dataLines []string
+
+			currentMockOpts = mockSMTPOptions{
+				serverTLSConfig: serverTLSConfig,
+				supportTLS:      true,
+				rcptSink: func(line string) {
+					mu.Lock()
+					rcpts = append(rcpts, line)
+					mu.Unlock()
+				},
+				dataSink: func(lines []string) {
+					mu.Lock()
+					dataLines = append(dataLines, lines...)
+					mu.Unlock()
+				},
+			}
+
+			cfg := config.SMTPConfig{
+				Host:     "127.0.0.2",
+				Port:     587,
+				Mail:     "noreply@smtp-cc.example.org",
+				Password: "secret",
+			}
+			s := NewSMTPSender(&cfg, "Test Site")
+
+			if err := s.Send(context.Background(), tt.msg, false); err != nil {
+				t.Fatalf("Send() failed: %v", err)
+			}
+
+			mu.Lock()
+			gotRcpts := append([]string(nil), rcpts...)
+			joinedData := strings.Join(dataLines, "\r\n")
+			mu.Unlock()
+
+			if len(gotRcpts) != len(tt.wantRcptTo) {
+				t.Fatalf("RCPT TO commands = %v, want %v", gotRcpts, tt.wantRcptTo)
+			}
+			for i, want := range tt.wantRcptTo {
+				if gotRcpts[i] != want {
+					t.Errorf("RCPT[%d] = %q, want %q", i, gotRcpts[i], want)
+				}
+			}
+			if !strings.Contains(joinedData, tt.wantToHeader) {
+				t.Errorf("expected %q in MIME data:\n%s", tt.wantToHeader, joinedData)
+			}
+			if tt.wantCcHeader != "" && !strings.Contains(joinedData, tt.wantCcHeader) {
+				t.Errorf("expected %q in MIME data:\n%s", tt.wantCcHeader, joinedData)
+			}
+			if tt.forbidCcHeader && strings.Contains(joinedData, "\r\nCc:") {
+				t.Errorf("did not expect Cc header in MIME data:\n%s", joinedData)
+			}
+			if tt.forbidBccHeader && strings.Contains(strings.ToLower(joinedData), "bcc:") {
+				t.Errorf("did not expect Bcc header in MIME data:\n%s", joinedData)
+			}
+			if tt.wantReplyTo != "" && !strings.Contains(joinedData, tt.wantReplyTo) {
+				t.Errorf("expected %q in MIME data:\n%s", tt.wantReplyTo, joinedData)
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1042,5 +1043,47 @@ func TestLoadConfig_ResolveAdminEmailsError_Fails(t *testing.T) {
 	_, err := LoadConfig(mDir, oDir)
 	if err == nil {
 		t.Fatal("expected LoadConfig to fail on admin_emails directory read error")
+	}
+}
+
+func TestParseLogLevel_AndConfigLogLevel(t *testing.T) {
+	tests := []struct {
+		name      string
+		envVal    string
+		wantLevel slog.Level
+	}{
+		{"default_empty", "", slog.LevelInfo},
+		{"debug_lowercase", "debug", slog.LevelDebug},
+		{"debug_mixed_case", "  DeBuG ", slog.LevelDebug},
+		{"info_uppercase", "INFO", slog.LevelInfo},
+		{"warn_mixed_case", "  WaRn ", slog.LevelWarn},
+		{"warning_long", "warning", slog.LevelWarn},
+		{"error_uppercase", "ERROR", slog.LevelError},
+		{"unknown_fallback", "trace", slog.LevelInfo},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ParseLogLevel(tt.envVal); got != tt.wantLevel {
+				t.Errorf("ParseLogLevel(%q) = %v, want %v", tt.envVal, got, tt.wantLevel)
+			}
+
+			mDir := t.TempDir()
+			oDir := t.TempDir()
+			writeTestFile(t, mDir, "smtp_host", "mail.example.com")
+			writeTestFile(t, mDir, "smtp_port", "465")
+			writeTestFile(t, mDir, "smtp_mail", "logtest@example.com")
+			writeTestFile(t, mDir, "smtp_password", "pass")
+
+			t.Setenv("NOTIFY_LOG_LEVEL", tt.envVal)
+			cfg, err := LoadConfig(mDir, oDir)
+			if err != nil {
+				t.Fatalf("LoadConfig unexpected error: %v", err)
+			}
+			wantStr := strings.ToLower(tt.wantLevel.String())
+			if cfg.LogLevel != wantStr {
+				t.Errorf("cfg.LogLevel = %q, want %q", cfg.LogLevel, wantStr)
+			}
+		})
 	}
 }

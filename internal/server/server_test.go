@@ -6,11 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -773,5 +775,81 @@ func TestDefaultSocketListen_Error(t *testing.T) {
 	_, err := defaultSocketListen(t.Context(), filepath.Join(t.TempDir(), "nonexistent", "sock.sock"))
 	if err == nil {
 		t.Fatalf("expected error from listen on non-existent directory")
+	}
+}
+
+func TestServer_Notify_CC_BCC_And_LogLevel(t *testing.T) {
+	origLogger := slog.Default()
+	defer slog.SetDefault(origLogger)
+
+	tests := []struct {
+		name         string
+		body         string
+		wantCC       []string
+		wantBCC      []string
+		level        slog.Level
+		wantDebugLog bool
+	}{
+		{
+			name:         "debug_level_emits_verbose_logs_and_forwards_cc_bcc",
+			level:        slog.LevelDebug,
+			body:         `{"to":["info@alpha.example"],"cc":["copy@beta.example"],"bcc":["hidden@gamma.example"],"subject":"Form Copy","body_text":"Body"}`,
+			wantCC:       []string{"copy@beta.example"},
+			wantBCC:      []string{"hidden@gamma.example"},
+			wantDebugLog: true,
+		},
+		{
+			name:         "info_level_suppresses_debug_logs_for_bcc_only_smtp",
+			level:        slog.LevelInfo,
+			body:         `{"to":[],"bcc":["onlybcc@delta.example"],"subject":"BCC Only","body_text":"Secret"}`,
+			wantCC:       nil,
+			wantBCC:      []string{"onlybcc@delta.example"},
+			wantDebugLog: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: tt.level})))
+
+			var received *sender.Message
+			channelName := "mock-mail-channel"
+			mSender := &mockSender{
+				name: channelName,
+				sendFunc: func(_ context.Context, msg *sender.Message, _ bool) error {
+					received = msg
+					return nil
+				},
+			}
+
+			cfg := &config.Config{
+				DefaultChannels:     []string{channelName},
+				SMTPEnabled:         false,
+				AdminFilterRequired: false,
+			}
+			r := router.NewRouter(cfg, map[string]sender.Sender{channelName: mSender})
+			srv := NewServer(cfg, r, ratelimit.NewLimiter(10, 10))
+
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/notify", strings.NewReader(tt.body))
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 OK, got %d (body: %s)", rec.Code, rec.Body.String())
+			}
+			if received == nil {
+				t.Fatal("expected smtp sender to receive decoded message")
+			}
+			if !slices.Equal(received.CC, tt.wantCC) || !slices.Equal(received.BCC, tt.wantBCC) {
+				t.Errorf("got CC=%v BCC=%v, want CC=%v BCC=%v", received.CC, received.BCC, tt.wantCC, tt.wantBCC)
+			}
+
+			logs := logBuf.String()
+			hasDebug := strings.Contains(logs, "received notification request")
+			if hasDebug != tt.wantDebugLog {
+				t.Errorf("debug log presence = %v, want %v (logs: %s)", hasDebug, tt.wantDebugLog, logs)
+			}
+		})
 	}
 }

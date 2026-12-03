@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/mail"
 	"net/url"
@@ -69,6 +70,7 @@ type RouteRule struct {
 type Config struct {
 	SocketPath          string
 	SiteName            string
+	LogLevel            string
 	Ntfy                NtfyConfig
 	Matrix              MatrixConfig
 	Telegram            TelegramConfig
@@ -521,6 +523,30 @@ func resolveAdminEmails(dir string) ([]string, error) {
 	return adminEmails, nil
 }
 
+func normalizeLogLevel(raw string) (string, slog.Level) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return "debug", slog.LevelDebug
+	case "warn", "warning":
+		return "warn", slog.LevelWarn
+	case "error":
+		return "error", slog.LevelError
+	default:
+		return "info", slog.LevelInfo
+	}
+}
+
+// ParseLogLevel translates a configured log level name into its slog.Level equivalent.
+func ParseLogLevel(raw string) slog.Level {
+	_, lvl := normalizeLogLevel(raw)
+	return lvl
+}
+
+func resolveLogLevel() string {
+	name, _ := normalizeLogLevel(os.Getenv("NOTIFY_LOG_LEVEL"))
+	return name
+}
+
 // LoadConfig loads and validates mandatory secrets, optional credentials, and environment overrides.
 func LoadConfig(mandatorySecretsDir, optionalSecretsDir string) (*Config, error) {
 	smtpEnabled := parseBoolEnv("NOTIFY_SMTP_ENABLED", true)
@@ -570,6 +596,7 @@ func LoadConfig(mandatorySecretsDir, optionalSecretsDir string) (*Config, error)
 	return &Config{
 		SocketPath:          socketPath,
 		SiteName:            resolveSiteName(),
+		LogLevel:            resolveLogLevel(),
 		Ntfy:                ntCfg,
 		Matrix:              mxCfg,
 		Telegram:            tgCfg,

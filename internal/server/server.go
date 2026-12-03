@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -142,14 +143,30 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, responsePayload{Status: "ok"})
 }
 
+func (s *Server) validateAttachments(attachments []sender.Attachment) string {
+	if s.maxMB <= 0 || len(attachments) == 0 {
+		return ""
+	}
+	maxBytes := s.maxMB * 1024 * 1024
+	for _, att := range attachments {
+		decodedLen := base64.StdEncoding.DecodedLen(len(att.ContentBase64))
+		if decodedLen > maxBytes {
+			return fmt.Sprintf("attachment %s exceeds size limit (%d MB)", att.Filename, s.maxMB)
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	if s.limiter != nil && !s.limiter.Allow() {
+		slog.Warn("notification rate limit exceeded")
 		writeJSON(w, http.StatusTooManyRequests, responsePayload{Error: "rate limit exceeded"})
 		return
 	}
 
 	var msg sender.Message
 	if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+		slog.Warn("invalid notification request body", "error", err)
 		writeJSON(w, http.StatusBadRequest, responsePayload{Error: "invalid request body: " + err.Error()})
 		return
 	}
@@ -157,32 +174,41 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(msg.Subject) == "" &&
 		strings.TrimSpace(msg.BodyText) == "" &&
 		strings.TrimSpace(msg.BodyHTML) == "" {
+		slog.Warn("rejected empty notification", "to", msg.To, "cc", msg.CC, "bcc", msg.BCC)
 		writeJSON(w, http.StatusBadRequest, responsePayload{Error: "empty notification: subject or body is required"})
 		return
 	}
 
-	if s.maxMB > 0 && len(msg.Attachments) > 0 {
-		maxBytes := s.maxMB * 1024 * 1024
-		for _, att := range msg.Attachments {
-			decodedLen := base64.StdEncoding.DecodedLen(len(att.ContentBase64))
-			if decodedLen > maxBytes {
-				writeJSON(w, http.StatusRequestEntityTooLarge, responsePayload{
-					Error: fmt.Sprintf("attachment %s exceeds size limit (%d MB)", att.Filename, s.maxMB),
-				})
-				return
-			}
-		}
+	if attErr := s.validateAttachments(msg.Attachments); attErr != "" {
+		slog.Warn("rejected oversized notification attachment", "subject", msg.Subject, "error", attErr)
+		writeJSON(w, http.StatusRequestEntityTooLarge, responsePayload{Error: attErr})
+		return
 	}
+
+	slog.Debug(
+		"received notification request",
+		"subject", msg.Subject,
+		"to", msg.To,
+		"cc", msg.CC,
+		"bcc", msg.BCC,
+		"reply_to", msg.ReplyTo,
+		"has_text", msg.BodyText != "",
+		"has_html", msg.BodyHTML != "",
+		"attachments", len(msg.Attachments),
+	)
 
 	if err := s.router.Dispatch(r.Context(), &msg); err != nil {
 		if errors.Is(err, router.ErrMissingSMTPRecipients) {
+			slog.Warn("notification rejected: missing smtp recipients", "subject", msg.Subject, "error", err)
 			writeJSON(w, http.StatusBadRequest, responsePayload{Error: err.Error()})
 			return
 		}
+		slog.Error("notification dispatch failed", "subject", msg.Subject, "error", err)
 		writeJSON(w, http.StatusBadGateway, responsePayload{Error: "dispatch failed: " + err.Error()})
 		return
 	}
 
+	slog.Debug("notification delivered", "subject", msg.Subject, "to", msg.To, "cc", msg.CC, "bcc", msg.BCC)
 	writeJSON(w, http.StatusOK, responsePayload{Status: "delivered"})
 }
 

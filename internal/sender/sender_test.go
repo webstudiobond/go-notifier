@@ -218,3 +218,45 @@ func TestSender_DefaultRetryDelay(t *testing.T) {
 		t.Fatalf("expected 600ms, got %v", d2)
 	}
 }
+
+func TestMessage_HasRecipients_And_ExtractEmailAddress(t *testing.T) {
+	hasRecipientsTests := []struct {
+		msg  *Message
+		name string
+		want bool
+	}{
+		{name: "nil_message", msg: nil, want: false},
+		{name: "empty_recipients", msg: &Message{}, want: false},
+		{name: "to_only", msg: &Message{To: []string{"to@alpha.example"}}, want: true},
+		{name: "cc_only", msg: &Message{CC: []string{"cc@beta.example"}}, want: true},
+		{name: "bcc_only", msg: &Message{BCC: []string{"bcc@gamma.example"}}, want: true},
+	}
+
+	for _, tt := range hasRecipientsTests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.msg.HasRecipients(); got != tt.want {
+				t.Errorf("HasRecipients() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	extractTests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "empty_string", raw: "   \r\n", want: ""},
+		{name: "plain_email", raw: "user@alpha.example", want: "user@alpha.example"},
+		{name: "display_name_angle_brackets", raw: "Jane Doe <jane@beta.example>", want: "jane@beta.example"},
+		{name: "utf8_display_name", raw: "Иван Петров <ivan@gamma.example>", want: "ivan@gamma.example"},
+		{name: "malformed_fallback_sanitized", raw: "  not-an-address\r\n ", want: "not-an-address"},
+	}
+
+	for _, tt := range extractTests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ExtractEmailAddress(tt.raw); got != tt.want {
+				t.Errorf("ExtractEmailAddress(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+}

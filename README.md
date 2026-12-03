@@ -106,6 +106,12 @@ Content-Type: application/json
   "to": [
     "admin@example.com"
   ],
+  "cc": [
+    "team@example.com"
+  ],
+  "bcc": [
+    "audit@example.com"
+  ],
   "attachments": [
     {
       "filename": "audit-report.pdf",
@@ -121,7 +127,9 @@ Content-Type: application/json
 - `body_text` *(string, optional)*: Plain-text fallback content.
 - `body_html` *(string, optional)*: HTML-formatted content.
 - `reply_to` *(string, optional)*: Email address for `Reply-To` header.
-- `to` *(array of strings, optional)*: Destination email addresses. Mandatory for SMTP delivery; optional for messenger-only notifications.
+- `to` *(array of strings, optional)*: Destination email addresses. Mandatory for SMTP delivery unless `cc` or `bcc` is provided; optional for messenger-only notifications.
+- `cc` *(array of strings, optional)*: Carbon copy email addresses included in the `Cc` MIME header and delivered via SMTP.
+- `bcc` *(array of strings, optional)*: Blind carbon copy email addresses delivered via SMTP without exposing them in MIME headers.
 - `attachments` *(array of objects, optional)*: File attachments encoded in Base64.
 
 #### Response Codes
@@ -180,6 +188,7 @@ Configuration is supplied via environment variables (operational knobs) and secr
 | `NOTIFY_RATE_LIMIT_PER_MINUTE` | `10` | Token bucket refill rate. Set to `0` to disable throttling. |
 | `NOTIFY_BURST` | `5` | Maximum token bucket burst capacity. |
 | `NOTIFY_MAX_ATTACHMENT_SIZE_MB` | `10` | Maximum size per individual attachment in megabytes. Set to `0` to disable limit. |
+| `NOTIFY_LOG_LEVEL` | `info` | Logging verbosity level (`debug`, `info`, `warn`, `error`). Set to `debug` to log inbound request payloads, routing decisions, and per-channel delivery results. |
 
 ### Operational Modes Matrix
 
@@ -210,7 +219,7 @@ NOTIFY_RULE_<NAME>_ATTACHMENTS="true|false"
 
 ### Rule Evaluation Logic
 
-1. **Recipient Filtering**: When both `NOTIFY_SMTP_ENABLED=true` and `NOTIFY_ADMIN_FILTER_REQUIRED=true`, messages whose recipients do not match `admin_emails.txt` are relayed exclusively to `smtp`. When filtering is disabled (`false`) or SMTP is disabled, this check is bypassed.
+1. **Recipient Filtering**: When both `NOTIFY_SMTP_ENABLED=true` and `NOTIFY_ADMIN_FILTER_REQUIRED=true`, messages whose `to`, `cc`, and `bcc` recipients do not match `admin_emails.txt` are relayed exclusively to `smtp`. When filtering is disabled (`false`) or SMTP is disabled, this check is bypassed.
 2. **Subject Matching**: For eligible messages, rules are scanned against `subject`.
    - On match: Message is dispatched to channels specified in `NOTIFY_RULE_<NAME>_TARGETS` (or `NOTIFY_CHANNELS` if targets are omitted). Attachments are forwarded only if `NOTIFY_RULE_<NAME>_ATTACHMENTS=true`.
 3. **Default Fallback**: If an eligible message matches no custom rules, it is routed to `NOTIFY_CHANNELS` with attachments disabled (`false`).

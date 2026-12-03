@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/mail"
+	"strings"
 	"time"
 )
 
@@ -33,7 +35,30 @@ type Message struct {
 	BodyHTML    string       `json:"body_html,omitempty"`
 	ReplyTo     string       `json:"reply_to,omitempty"`
 	To          []string     `json:"to"`
+	CC          []string     `json:"cc,omitempty"`
+	BCC         []string     `json:"bcc,omitempty"`
 	Attachments []Attachment `json:"attachments,omitempty"`
+}
+
+// HasRecipients reports whether the message specifies at least one destination address across To, CC, or BCC.
+func (m *Message) HasRecipients() bool {
+	if m == nil {
+		return false
+	}
+	return len(m.To) > 0 || len(m.CC) > 0 || len(m.BCC) > 0
+}
+
+// ExtractEmailAddress isolates the bare email address from an RFC 5322 address string.
+func ExtractEmailAddress(raw string) string {
+	sanitized := strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(raw)
+	trimmed := strings.TrimSpace(sanitized)
+	if trimmed == "" {
+		return ""
+	}
+	if parsed, err := mail.ParseAddress(trimmed); err == nil && parsed.Address != "" {
+		return strings.TrimSpace(parsed.Address)
+	}
+	return trimmed
 }
 
 // Sender defines the contract implemented by each notification channel.

@@ -57,7 +57,7 @@ func TestRouter_IsAdminNotification(t *testing.T) {
 		{
 			name:        "mixed recipients with admin present",
 			adminEmails: []string{"alerts@delta.example"},
-			recipients:  []string{"user@client.example", "alerts@delta.example"},
+			recipients:  []string{"   ", "user@client.example", "alerts@delta.example"},
 			expected:    true,
 		},
 	}
@@ -600,6 +600,103 @@ func TestRouter_Dispatch_HTMLHandling(t *testing.T) {
 			}
 			if len(tt.initialAttachments) > 0 && len(messengerPayload.Attachments) != 1 {
 				t.Errorf("Messenger attachments count = %d, want 1", len(messengerPayload.Attachments))
+			}
+		})
+	}
+}
+
+func TestRouter_AdminCCBCC_And_SMTPRecipientFallback(t *testing.T) {
+	extraCh := "stream-cc"
+
+	tests := []struct {
+		msg             *sender.Message
+		name            string
+		wantAllChannels bool
+		wantIsAdmin     bool
+		wantDispatchErr bool
+	}{
+		{
+			name: "admin_in_cc_matches_messengers",
+			msg: &sender.Message{
+				To:      []string{"customer@alpha.example"},
+				CC:      []string{"Admin Ops <admin@cc-route.example>"},
+				Subject: "Form submission",
+			},
+			wantIsAdmin:     true,
+			wantAllChannels: true,
+		},
+		{
+			name: "admin_in_bcc_matches_messengers",
+			msg: &sender.Message{
+				To:      []string{"customer@beta.example"},
+				BCC:     []string{"ADMIN@BCC-ROUTE.EXAMPLE"},
+				Subject: "Order receipt",
+			},
+			wantIsAdmin:     true,
+			wantAllChannels: true,
+		},
+		{
+			name: "non_admin_cc_and_bcc_route_smtp_only",
+			msg: &sender.Message{
+				To:      []string{"customer@gamma.example"},
+				CC:      []string{"team@gamma.example"},
+				BCC:     []string{"audit@gamma.example"},
+				Subject: "Customer invoice",
+			},
+			wantIsAdmin:     false,
+			wantAllChannels: false,
+		},
+		{
+			name: "bcc_only_satisfies_smtp_recipient_requirement",
+			msg: &sender.Message{
+				BCC:      []string{"hidden@delta.example"},
+				Subject:  "Hidden copy",
+				BodyText: "Body",
+			},
+			wantIsAdmin:     false,
+			wantAllChannels: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			received := make(map[string]*sender.Message)
+			channels, senders := createSMTPSenderMap(extraCh, received, &mu)
+
+			cfg := &config.Config{
+				AdminEmails:         []string{"admin@cc-route.example", "admin@bcc-route.example"},
+				DefaultChannels:     channels,
+				SMTPEnabled:         true,
+				AdminFilterRequired: true,
+			}
+			r := NewRouter(cfg, senders)
+
+			if gotAdmin := r.IsAdminNotification(tt.msg); gotAdmin != tt.wantIsAdmin {
+				t.Errorf("IsAdminNotification() = %v, want %v", gotAdmin, tt.wantIsAdmin)
+			}
+
+			wantTargets := channels[:1]
+			if tt.wantAllChannels {
+				wantTargets = channels
+			}
+			targets, _ := r.ResolveTargets(tt.msg)
+			if !slices.Equal(targets, wantTargets) {
+				t.Errorf("ResolveTargets() = %v, want %v", targets, wantTargets)
+			}
+
+			err := r.Dispatch(context.Background(), tt.msg)
+			if (err != nil) != tt.wantDispatchErr {
+				t.Fatalf("Dispatch() error = %v, wantErr = %v", err, tt.wantDispatchErr)
+			}
+
+			if tt.wantIsAdmin {
+				mu.Lock()
+				messengerMsg := received[extraCh]
+				mu.Unlock()
+				if messengerMsg == nil || !slices.Equal(messengerMsg.CC, tt.msg.CC) || !slices.Equal(messengerMsg.BCC, tt.msg.BCC) {
+					t.Errorf("expected messenger message to preserve CC/BCC, got %+v", messengerMsg)
+				}
 			}
 		})
 	}

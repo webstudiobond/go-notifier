@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -47,19 +48,26 @@ func NewRouter(cfg *config.Config, senders map[string]sender.Sender) *Router {
 	}
 }
 
-// IsAdminNotification reports whether any recipient in msg matches the explicit admin email list.
-func (r *Router) IsAdminNotification(msg *sender.Message) bool {
-	if len(r.adminEmails) == 0 {
-		return false
-	}
-
-	for _, recipient := range msg.To {
-		clean := strings.ToLower(strings.TrimSpace(recipient))
+func (r *Router) hasAdminAddress(addrs []string) bool {
+	for _, recipient := range addrs {
+		clean := strings.ToLower(sender.ExtractEmailAddress(recipient))
+		if clean == "" {
+			continue
+		}
 		if _, exists := r.adminEmails[clean]; exists {
 			return true
 		}
 	}
 	return false
+}
+
+// IsAdminNotification reports whether any recipient across To, CC, or BCC matches the explicit admin email list.
+func (r *Router) IsAdminNotification(msg *sender.Message) bool {
+	if len(r.adminEmails) == 0 || msg == nil {
+		return false
+	}
+
+	return r.hasAdminAddress(msg.To) || r.hasAdminAddress(msg.CC) || r.hasAdminAddress(msg.BCC)
 }
 
 // ResolveTargets determines target channels and attachment delivery status for a message.
@@ -97,6 +105,8 @@ func prepareMessengerMessage(msg *sender.Message, sendAttachments bool) *sender.
 
 	res := &sender.Message{
 		To:          slices.Clone(msg.To),
+		CC:          slices.Clone(msg.CC),
+		BCC:         slices.Clone(msg.BCC),
 		Subject:     msg.Subject,
 		BodyText:    bodyText,
 		BodyHTML:    "",
@@ -120,11 +130,20 @@ func (r *Router) Dispatch(ctx context.Context, msg *sender.Message) error {
 		return errors.New("no active channels resolved for delivery")
 	}
 
+	slog.Debug(
+		"resolved notification targets",
+		"subject", msg.Subject,
+		"is_admin", r.IsAdminNotification(msg),
+		"targets", targets,
+		"send_attachments", sendAttachments,
+	)
+
 	smtpIdx := slices.Index(targets, "smtp")
-	if smtpIdx >= 0 && len(msg.To) == 0 {
+	if smtpIdx >= 0 && !msg.HasRecipients() {
 		if len(targets) == 1 {
 			return ErrMissingSMTPRecipients
 		}
+		slog.Debug("skipping smtp channel because no recipients were provided", "subject", msg.Subject)
 		targets = slices.Delete(slices.Clone(targets), smtpIdx, smtpIdx+1)
 	}
 
@@ -135,6 +154,7 @@ func (r *Router) Dispatch(ctx context.Context, msg *sender.Message) error {
 	for _, targetName := range targets {
 		s, exists := r.senders[targetName]
 		if !exists {
+			slog.Debug("skipping unregistered channel", "channel", targetName)
 			continue
 		}
 
@@ -147,10 +167,13 @@ func (r *Router) Dispatch(ctx context.Context, msg *sender.Message) error {
 		go func(drv sender.Sender, payload *sender.Message) {
 			defer wg.Done()
 			if err := drv.Send(ctx, payload, sendAttachments); err != nil {
+				slog.Debug("channel delivery failed", "channel", drv.Name(), "error", err)
 				errMu.Lock()
 				errs = append(errs, fmt.Errorf("sender %s error: %w", drv.Name(), err))
 				errMu.Unlock()
+				return
 			}
+			slog.Debug("channel delivery succeeded", "channel", drv.Name())
 		}(s, targetMsg)
 	}
 
