@@ -410,8 +410,8 @@ func handleMockSMTPConn(ctx context.Context, conn net.Conn, opts mockSMTPOptions
 func TestSMTPSender_Name(t *testing.T) {
 	cfg := config.SMTPAccountConfig{}
 	sender := NewSMTPSender(&cfg, "Site")
-	if sender.Name() != "smtp" {
-		t.Fatalf("expected Name 'smtp', got %q", sender.Name())
+	if sender.Name() != smtpSenderName {
+		t.Fatalf("expected Name %q, got %q", smtpSenderName, sender.Name())
 	}
 }
 
@@ -553,6 +553,13 @@ func TestSMTPSender_DefaultSMTPDialContext(t *testing.T) {
 		d := defaultDialer()
 		if d == nil {
 			t.Fatal("expected non-nil default dialer")
+		}
+		netDialer, ok := d.(*net.Dialer)
+		if !ok {
+			t.Fatalf("expected *net.Dialer, got %T", d)
+		}
+		if netDialer.Timeout != 5*time.Second {
+			t.Fatalf("default dialer Timeout = %v, want %v", netDialer.Timeout, 5*time.Second)
 		}
 	})
 
@@ -1570,6 +1577,239 @@ func TestSMTPSender_CC_BCC_And_ReplyTo(t *testing.T) {
 			}
 			if tt.wantReplyTo != "" && !strings.Contains(joinedData, tt.wantReplyTo) {
 				t.Errorf("expected %q in MIME data:\n%s", tt.wantReplyTo, joinedData)
+			}
+		})
+	}
+}
+
+type failingDeadlineConn struct {
+	net.Conn
+}
+
+func (c *failingDeadlineConn) SetDeadline(_ time.Time) error {
+	return errors.New("simulated deadline error")
+}
+
+var stalledServerConns []net.Conn
+
+func mockStalledPipeDialContext(_ context.Context, _, _ string) (net.Conn, error) {
+	client, server := net.Pipe()
+	stalledServerConns = append(stalledServerConns, server)
+	return client, nil
+}
+
+func TestSMTPSender_BindConnContext_StalledServer(t *testing.T) {
+	origDial := smtpDialContext
+	defer func() {
+		smtpDialContext = origDial
+		for _, conn := range stalledServerConns {
+			if err := conn.Close(); err != nil {
+				t.Logf("close stalled server pipe: %v", err)
+			}
+		}
+		stalledServerConns = nil
+	}()
+	smtpDialContext = mockStalledPipeDialContext
+
+	origTLSConfig := newTLSConfig
+	defer func() { newTLSConfig = origTLSConfig }()
+	newTLSConfig = mockTestTLSConfig
+
+	tests := []struct {
+		name string
+		port int
+	}{
+		{name: "starttls stalled greeting unblocks on deadline", port: 587},
+		{name: "implicit tls stalled handshake unblocks on deadline", port: 465},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := config.SMTPAccountConfig{
+				Host:     "stalled.example.com",
+				Port:     tt.port,
+				Mail:     "noreply@example.com",
+				Password: "password123",
+			}
+			s := NewSMTPSender(&cfg, "Stalled Site")
+			msg := &Message{
+				To:       []string{"rcpt@example.org"},
+				Subject:  "Timeout test",
+				BodyText: "Body",
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+
+			start := time.Now()
+			err := s.Send(ctx, msg, false)
+			elapsed := time.Since(start)
+			if err == nil {
+				t.Fatal("expected timeout error from stalled server")
+			}
+			if tt.port == 465 && strings.Contains(err.Error(), "close raw connection") {
+				t.Fatalf("unexpected double-close error masking tls handshake failure: %v", err)
+			}
+			if elapsed > time.Second {
+				t.Fatalf("expected prompt timeout, took %v", elapsed)
+			}
+		})
+	}
+}
+
+func TestNewSMTPSender_NilConfig(t *testing.T) {
+	s := NewSMTPSender(nil, "Nil Site")
+	if s.Name() != smtpSenderName {
+		t.Fatalf("Name() = %q, want %q", s.Name(), smtpSenderName)
+	}
+}
+
+func TestApplyConnDeadline_Error(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Logf("close server pipe: %v", err)
+		}
+		if err := client.Close(); err != nil {
+			t.Logf("close client pipe: %v", err)
+		}
+	}()
+
+	applyConnDeadline(&failingDeadlineConn{Conn: client}, time.Now().Add(time.Second))
+}
+
+func TestSMTPSender_CancelledContextSkipsDial(t *testing.T) {
+	origDial := smtpDialContext
+	dialed := false
+	smtpDialContext = func(context.Context, string, string) (net.Conn, error) {
+		dialed = true
+		return nil, errors.New("should not dial")
+	}
+	t.Cleanup(func() { smtpDialContext = origDial })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cfg := config.SMTPAccountConfig{Host: "skip.example.com", Port: 587, Mail: "skip-sender@alpha.example", Password: "pw"}
+	err := NewSMTPSender(&cfg, "Skip Site").Send(ctx, &Message{To: []string{"rcpt@example.org"}, Subject: "Hi"}, false)
+	if err == nil || !strings.Contains(err.Error(), "smtp send cancelled") {
+		t.Fatalf("expected smtp send cancelled error, got %v", err)
+	}
+	if dialed {
+		t.Fatal("expected dial not to be invoked on cancelled context")
+	}
+}
+
+type recordingDeadlineConn struct {
+	net.Conn
+	deadline time.Time
+	mu       sync.Mutex
+}
+
+func (c *recordingDeadlineConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *recordingDeadlineConn) getDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline
+}
+
+func TestBindConnContext_FallbackAndCancelled(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Logf("close server pipe: %v", err)
+		}
+		if err := client.Close(); err != nil {
+			t.Logf("close client pipe: %v", err)
+		}
+	})
+
+	rec := &recordingDeadlineConn{Conn: client}
+	stop := bindConnContext(context.Background(), rec)
+	stop()
+	got := rec.getDeadline()
+	if got.IsZero() || time.Until(got) > defaultSMTPTransactionTimeout+time.Second {
+		t.Fatalf("expected fallback transaction deadline, got %v", got)
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rec2 := &recordingDeadlineConn{Conn: client}
+	stop2 := bindConnContext(cancelledCtx, rec2)
+	defer stop2()
+	var got2 time.Time
+	for range 50 {
+		got2 = rec2.getDeadline()
+		if !got2.IsZero() && time.Until(got2) <= time.Second {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got2.IsZero() || time.Until(got2) > time.Second {
+		t.Fatalf("expected immediate deadline for cancelled ctx, got %v", got2)
+	}
+}
+
+func TestCloseSMTPClient_SkipsQuitWhenDisabledOrCancelled(t *testing.T) {
+	tests := []struct {
+		name      string
+		timeout   time.Duration
+		cancelCtx bool
+		sendQuit  bool
+		closeErr  bool
+	}{
+		{name: "cancelled context skips quit", cancelCtx: true, sendQuit: true},
+		{name: "failed transaction skips quit with active context", cancelCtx: false, sendQuit: false},
+		{name: "short deadline caps quit and falls back to close", timeout: 50 * time.Millisecond, sendQuit: true},
+		{name: "client close error is logged at debug", sendQuit: false, closeErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			t.Cleanup(func() {
+				if err := serverConn.Close(); err != nil {
+					t.Logf("close server pipe: %v", err)
+				}
+			})
+
+			go func() {
+				if _, err := serverConn.Write([]byte("220 mock.example.com ESMTP\r\n")); err != nil {
+					return
+				}
+			}()
+
+			wrapped := clientConn
+			if tt.closeErr {
+				wrapped = &errCloserConn{Conn: clientConn}
+			}
+
+			smtpClient, err := smtp.NewClient(wrapped, "mock.example.com")
+			if err != nil {
+				t.Fatalf("smtp.NewClient: %v", err)
+			}
+
+			ctx := context.Background()
+			cancel := func() {}
+			switch {
+			case tt.cancelCtx:
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			case tt.timeout > 0:
+				ctx, cancel = context.WithTimeout(ctx, tt.timeout)
+			}
+			defer cancel()
+
+			start := time.Now()
+			closeSMTPClient(ctx, wrapped, smtpClient, tt.sendQuit)
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("expected closeSMTPClient to return promptly")
 			}
 		})
 	}

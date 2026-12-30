@@ -22,12 +22,53 @@ import (
 	"github.com/webstudiobond/go-notifier/internal/config"
 )
 
+const (
+	defaultSMTPDialTimeout        = 5 * time.Second
+	defaultSMTPTransactionTimeout = 30 * time.Second
+	defaultSMTPQuitTimeout        = time.Second
+)
+
+var errEmptyRecipients = errors.New("cannot deliver mail: recipient list is empty")
+
 type contextDialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 func defaultDialer() contextDialer {
-	return &net.Dialer{Timeout: 30 * time.Second}
+	return &net.Dialer{Timeout: defaultSMTPDialTimeout}
+}
+
+func applyConnDeadline(conn net.Conn, deadline time.Time) {
+	if err := conn.SetDeadline(deadline); err != nil {
+		slog.Debug("smtp connection deadline update failed", "error", err)
+	}
+}
+
+func bindConnContext(ctx context.Context, conn net.Conn) func() bool {
+	if deadline, ok := ctx.Deadline(); ok {
+		applyConnDeadline(conn, deadline)
+	} else {
+		applyConnDeadline(conn, time.Now().Add(defaultSMTPTransactionTimeout))
+	}
+	return context.AfterFunc(ctx, func() {
+		applyConnDeadline(conn, time.Now())
+	})
+}
+
+func closeSMTPClient(ctx context.Context, conn net.Conn, client *smtp.Client, sendQuit bool) {
+	if sendQuit && ctx.Err() == nil {
+		quitDeadline := time.Now().Add(defaultSMTPQuitTimeout)
+		if deadline, ok := ctx.Deadline(); ok && deadline.Before(quitDeadline) {
+			quitDeadline = deadline
+		}
+		applyConnDeadline(conn, quitDeadline)
+		if err := client.Quit(); err == nil {
+			return
+		}
+	}
+	if closeErr := client.Close(); closeErr != nil {
+		slog.Debug("smtp client close failed", "error", closeErr)
+	}
 }
 
 func defaultSMTPDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -75,22 +116,29 @@ type SMTPSender struct {
 
 // NewSMTPSender creates an initialized SMTPSender driver.
 func NewSMTPSender(cfg *config.SMTPAccountConfig, siteName string) *SMTPSender {
+	var account config.SMTPAccountConfig
+	if cfg != nil {
+		account = *cfg
+	}
 	return &SMTPSender{
 		siteName: siteName,
-		cfg:      *cfg,
+		cfg:      account,
 	}
 }
 
 // Name returns the driver identifier.
 func (s *SMTPSender) Name() string {
-	return "smtp"
+	return smtpSenderName
 }
 
 // Send builds standard MIME messages with optional attachments and delivers them to the SMTP server.
 func (s *SMTPSender) Send(ctx context.Context, msg *Message, _ bool) error {
 	recipients := msg.UniqueRecipients()
 	if len(recipients) == 0 {
-		return errors.New("cannot deliver mail: recipient list is empty")
+		return errEmptyRecipients
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("smtp send cancelled: %w", err)
 	}
 
 	slog.Debug(
@@ -121,10 +169,12 @@ func (s *SMTPSender) sendImplicitTLS(ctx context.Context, addr string, data []by
 	if err != nil {
 		return fmt.Errorf("dial smtp tls: %w", err)
 	}
+	stopDeadline := bindConnContext(ctx, rawConn)
+	defer stopDeadline()
 
 	tlsConn := tls.Client(rawConn, tlsConfig)
 	if err = tlsConn.HandshakeContext(ctx); err != nil {
-		if closeErr := rawConn.Close(); closeErr != nil {
+		if closeErr := rawConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 			return fmt.Errorf("%w: close raw connection: %w", err, closeErr)
 		}
 		return fmt.Errorf("smtp tls handshake: %w", err)
@@ -132,20 +182,15 @@ func (s *SMTPSender) sendImplicitTLS(ctx context.Context, addr string, data []by
 
 	client, err := smtpNewClient(tlsConn, s.cfg.Host)
 	if err != nil {
-		if closeErr := tlsConn.Close(); closeErr != nil {
+		if closeErr := tlsConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 			return fmt.Errorf("%w: close tls connection: %w", err, closeErr)
 		}
 		return fmt.Errorf("init smtp client: %w", err)
 	}
-	defer func() {
-		if qErr := client.Quit(); qErr != nil {
-			if closeErr := client.Close(); closeErr != nil {
-				return
-			}
-		}
-	}()
 
-	return s.executeSMTPTransaction(ctx, client, data, recipients)
+	txErr := s.executeSMTPTransaction(ctx, client, data, recipients)
+	closeSMTPClient(ctx, rawConn, client, txErr == nil)
+	return txErr
 }
 
 func (s *SMTPSender) sendStartTLS(ctx context.Context, addr string, data []byte, recipients []string) error {
@@ -153,30 +198,28 @@ func (s *SMTPSender) sendStartTLS(ctx context.Context, addr string, data []byte,
 	if err != nil {
 		return fmt.Errorf("dial smtp: %w", err)
 	}
+	stopDeadline := bindConnContext(ctx, conn)
+	defer stopDeadline()
 
 	client, err := smtpNewClient(conn, s.cfg.Host)
 	if err != nil {
-		if closeErr := conn.Close(); closeErr != nil {
+		if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 			return fmt.Errorf("%w: close connection: %w", err, closeErr)
 		}
 		return fmt.Errorf("init smtp client: %w", err)
 	}
-	defer func() {
-		if qErr := client.Quit(); qErr != nil {
-			if closeErr := client.Close(); closeErr != nil {
-				return
-			}
-		}
-	}()
 
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		tlsConfig := newTLSConfig(s.cfg.Host)
 		if err = client.StartTLS(tlsConfig); err != nil {
+			closeSMTPClient(ctx, conn, client, false)
 			return fmt.Errorf("smtp starttls: %w", err)
 		}
 	}
 
-	return s.executeSMTPTransaction(ctx, client, data, recipients)
+	txErr := s.executeSMTPTransaction(ctx, client, data, recipients)
+	closeSMTPClient(ctx, conn, client, txErr == nil)
+	return txErr
 }
 
 func (s *SMTPSender) executeSMTPTransaction(ctx context.Context, client *smtp.Client, data []byte, recipients []string) error {

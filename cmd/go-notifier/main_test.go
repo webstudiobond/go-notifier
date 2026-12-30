@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -239,12 +240,13 @@ func TestDefaultRun(t *testing.T) {
 		name       string
 		configPath string
 		errSubstr  string
+		wantLog    string
 		wantErr    bool
 	}{
 		{name: "missing config returns load error", configPath: missingPath, wantErr: true, errSubstr: "load configuration"},
 		{name: "invalid json returns load error", configPath: invalidPath, wantErr: true, errSubstr: "load configuration"},
-		{name: "smtp only config starts cleanly", configPath: smtpOnlyPath},
-		{name: "full config with all channel types starts cleanly", configPath: fullPath},
+		{name: "smtp only config starts cleanly", configPath: smtpOnlyPath, wantLog: `"failover_enabled":false`},
+		{name: "full config with all channel types starts cleanly", configPath: fullPath, wantLog: `"failover_enabled":true`},
 	}
 
 	for _, tt := range tests {
@@ -252,12 +254,20 @@ func TestDefaultRun(t *testing.T) {
 			newServer = mockServerClosedFactory
 			sockPath := filepath.Join(t.TempDir(), "notify.sock")
 
+			var buf bytes.Buffer
+			prevLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
 			err := defaultRun(tt.configPath, sockPath)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("defaultRun() error = %v, wantErr = %v", err, tt.wantErr)
 			}
 			if tt.errSubstr != "" && (err == nil || !strings.Contains(err.Error(), tt.errSubstr)) {
 				t.Fatalf("expected error containing %q, got %v", tt.errSubstr, err)
+			}
+			if tt.wantLog != "" && !strings.Contains(buf.String(), tt.wantLog) {
+				t.Fatalf("expected log %q, got %s", tt.wantLog, buf.String())
 			}
 		})
 	}
@@ -310,6 +320,10 @@ func TestBuildChannelSenders(t *testing.T) {
 	for _, entry := range entries {
 		if senders[entry.name] == nil {
 			t.Errorf("expected sender for %q", entry.name)
+			continue
+		}
+		if got := senders[entry.name].Name(); got != entry.name {
+			t.Errorf("sender[%q].Name() = %q, want %q", entry.name, got, entry.name)
 		}
 	}
 	if _, exists := senders["unknown-ch"]; exists {

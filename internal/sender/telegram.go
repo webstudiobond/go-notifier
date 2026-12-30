@@ -4,13 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
+	"html"
 	"io"
 	"mime/multipart"
 	"net/http"
-	"strings"
-	"time"
+	"net/url"
+	"unicode/utf16"
+
+	"github.com/webstudiobond/go-notifier/internal/config"
+)
+
+const (
+	telegramMaxUTF16        = 4000
+	telegramMaxSubjectUTF16 = 256
+	telegramTruncatedSuffix = "\n...(truncated)"
+	telegramTitleEllipsis   = "..."
 )
 
 func defaultNewMultipartWriter(w io.Writer) *multipart.Writer {
@@ -24,6 +33,7 @@ var (
 // TelegramSender dispatches notifications and documents to Telegram.
 type TelegramSender struct {
 	client   *http.Client
+	name     string
 	baseURL  string
 	token    string
 	chatID   string
@@ -37,11 +47,10 @@ type tgMessagePayload struct {
 }
 
 // NewTelegramSender creates an initialized TelegramSender driver.
-func NewTelegramSender(token, chatID, siteName string) *TelegramSender {
+func NewTelegramSender(name, token, chatID, siteName string) *TelegramSender {
 	return &TelegramSender{
-		client: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		client:   newDefaultHTTPClient(),
+		name:     normalizeSenderName(name, config.ChannelTypeTelegram),
 		baseURL:  "https://api.telegram.org",
 		token:    token,
 		chatID:   chatID,
@@ -51,7 +60,7 @@ func NewTelegramSender(token, chatID, siteName string) *TelegramSender {
 
 // Name returns the driver identifier.
 func (s *TelegramSender) Name() string {
-	return "telegram"
+	return s.name
 }
 
 // Send formats and delivers text messages and optional documents to Telegram.
@@ -71,33 +80,64 @@ func (s *TelegramSender) Send(ctx context.Context, msg *Message, sendAttachments
 	return nil
 }
 
+func (s *TelegramSender) endpoint(apiMethod string) string {
+	return s.baseURL + "/bot" + url.PathEscape(s.token) + "/" + url.PathEscape(apiMethod)
+}
+
 func (s *TelegramSender) formatMessage(msg *Message) string {
-	var sb strings.Builder
-	sb.WriteString("🔔 *")
-	sb.WriteString(s.siteName)
-	sb.WriteString("*\n\n")
+	siteName := clipUTF16(s.siteName, telegramMaxSubjectUTF16, telegramTitleEllipsis)
+	subject := clipUTF16(msg.Subject, telegramMaxSubjectUTF16, telegramTitleEllipsis)
 
-	sb.WriteString("*Subject:* ")
-	sb.WriteString(msg.Subject)
-	sb.WriteString("\n\n")
-
+	header := "🔔 <b>" + html.EscapeString(siteName) + "</b>\n\n<b>Subject:</b> " + html.EscapeString(subject) + "\n\n"
 	content := msg.BodyText
 	if content == "" {
 		content = msg.BodyHTML
 	}
-	if len(content) > 3500 {
-		content = content[:3500] + "\n...(truncated)"
+	content = clipUTF16(content, max(telegramMaxUTF16-utf16Len(header), 0), telegramTruncatedSuffix)
+	return header + html.EscapeString(content)
+}
+
+func clipUTF16(value string, maxUnits int, suffix string) string {
+	if utf16Len(value) <= maxUnits {
+		return value
 	}
-	sb.WriteString(content)
-	return sb.String()
+	limit := max(maxUnits-utf16Len(suffix), 0)
+	return truncateUTF16(value, limit) + suffix
+}
+
+func runeUTF16Units(r rune) int {
+	return max(utf16.RuneLen(r), 1)
+}
+
+func utf16Len(value string) int {
+	units := 0
+	for _, r := range value {
+		units += runeUTF16Units(r)
+	}
+	return units
+}
+
+func truncateUTF16(value string, maxUnits int) string {
+	if maxUnits <= 0 {
+		return ""
+	}
+	units := 0
+	for i, r := range value {
+		n := runeUTF16Units(r)
+		if units+n > maxUnits {
+			return value[:i]
+		}
+		units += n
+	}
+	return value
 }
 
 func (s *TelegramSender) sendTextMessage(ctx context.Context, text string) error {
-	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", s.baseURL, s.token)
+	endpoint := s.endpoint("sendMessage")
 	payload := tgMessagePayload{
 		ChatID:    s.chatID,
 		Text:      text,
-		ParseMode: "Markdown",
+		ParseMode: "HTML",
 	}
 
 	raw, err := jsonMarshal(payload)
@@ -105,10 +145,10 @@ func (s *TelegramSender) sendTextMessage(ctx context.Context, text string) error
 		return fmt.Errorf("marshal telegram payload: %w", err)
 	}
 
-	return s.executeWithRetry(ctx, func() (*http.Request, error) {
-		req, err := newHTTPRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	return executeHTTPRetry(ctx, s.client, config.ChannelTypeTelegram, func() (*http.Request, error) {
+		req, err := newSanitizedRequest(ctx, http.MethodPost, endpoint, "telegram message", bytes.NewReader(raw))
 		if err != nil {
-			return nil, fmt.Errorf("create telegram message request: %w", err)
+			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		return req, nil
@@ -141,66 +181,15 @@ func (s *TelegramSender) sendDocument(ctx context.Context, att Attachment) error
 		return fmt.Errorf("close telegram multipart writer: %w", err)
 	}
 
-	endpoint := fmt.Sprintf("%s/bot%s/sendDocument", s.baseURL, s.token)
+	endpoint := s.endpoint("sendDocument")
 	contentType := w.FormDataContentType()
 
-	return s.executeWithRetry(ctx, func() (*http.Request, error) {
-		req, err := newHTTPRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(buf.Bytes()))
+	return executeHTTPRetry(ctx, s.client, config.ChannelTypeTelegram, func() (*http.Request, error) {
+		req, err := newSanitizedRequest(ctx, http.MethodPost, endpoint, "telegram document", bytes.NewReader(buf.Bytes()))
 		if err != nil {
-			return nil, fmt.Errorf("create telegram document request: %w", err)
+			return nil, err
 		}
 		req.Header.Set("Content-Type", contentType)
 		return req, nil
 	})
-}
-
-func (s *TelegramSender) executeWithRetry(ctx context.Context, reqFactory func() (*http.Request, error)) error {
-	var lastErr error
-	for attempt := range defaultMaxAttempts {
-		req, err := reqFactory()
-		if err != nil {
-			return err
-		}
-
-		resp, err := s.client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("telegram request failed: %w", err)
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("context cancelled during retry: %w", ctx.Err())
-			case <-time.After(retryDelay(attempt)):
-				continue
-			}
-		}
-
-		body, readErr := io.ReadAll(resp.Body)
-		if readErr != nil {
-			body = []byte("unable to read response")
-		}
-
-		closeErr := resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			if closeErr != nil {
-				return fmt.Errorf("close telegram response: %w", closeErr)
-			}
-			return nil
-		}
-
-		if closeErr != nil {
-			lastErr = fmt.Errorf("telegram returned status %d: %s (close: %w)", resp.StatusCode, string(body), closeErr)
-		} else {
-			lastErr = fmt.Errorf("telegram returned status %d: %s", resp.StatusCode, string(body))
-		}
-
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("context cancelled during retry: %w", ctx.Err())
-		case <-time.After(retryDelay(attempt)):
-		}
-	}
-
-	if lastErr == nil {
-		return errors.New("telegram request failed with unknown error")
-	}
-	return lastErr
 }

@@ -47,14 +47,17 @@ type responsePayload struct {
 	Error  string `json:"error,omitempty"`
 }
 
+const defaultDispatchTimeout = 12 * time.Second
+
 // Server manages the Unix domain socket HTTP listener and handles incoming dispatch requests.
 type Server struct {
-	listener   net.Listener
-	router     *router.Router
-	limiter    *ratelimit.Limiter
-	httpServer *http.Server
-	socketPath string
-	maxMB      int
+	listener        net.Listener
+	router          *router.Router
+	limiter         *ratelimit.Limiter
+	httpServer      *http.Server
+	socketPath      string
+	dispatchTimeout time.Duration
+	maxMB           int
 }
 
 // NewServer initializes a new Server instance.
@@ -67,10 +70,11 @@ func NewServer(socketPath string, cfg *config.Config, r *router.Router, l *ratel
 		maxMB = cfg.MaxAttachmentSizeMB
 	}
 	s := &Server{
-		router:     r,
-		limiter:    l,
-		socketPath: socketPath,
-		maxMB:      maxMB,
+		router:          r,
+		limiter:         l,
+		socketPath:      socketPath,
+		dispatchTimeout: defaultDispatchTimeout,
+		maxMB:           maxMB,
 	}
 
 	mux := http.NewServeMux()
@@ -165,6 +169,13 @@ func (s *Server) validateAttachments(attachments []sender.Attachment) string {
 	return ""
 }
 
+func (s *Server) effectiveDispatchTimeout() time.Duration {
+	if s.dispatchTimeout > 0 {
+		return s.dispatchTimeout
+	}
+	return defaultDispatchTimeout
+}
+
 func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	if s.limiter != nil && !s.limiter.Allow() {
 		slog.Warn("notification rate limit exceeded")
@@ -211,8 +222,22 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 		"attachments", len(msg.Attachments),
 	)
 
-	if err := s.router.Dispatch(r.Context(), &msg); err != nil {
-		slog.Error("notification dispatch failed", "subject", msg.Subject, "error", err)
+	if s.router == nil {
+		slog.Error("notification dispatch failed: router is not configured", "subject", msg.Subject)
+		writeJSON(w, http.StatusBadGateway, responsePayload{Error: "dispatch failed"})
+		return
+	}
+
+	dispatchCtx, cancel := context.WithTimeout(r.Context(), s.effectiveDispatchTimeout())
+	defer cancel()
+
+	if err := s.router.Dispatch(dispatchCtx, &msg); err != nil {
+		slog.Error(
+			"notification dispatch failed",
+			"subject", msg.Subject,
+			"timed_out", sender.IsTimeoutError(err),
+		)
+		slog.Debug("notification dispatch error detail", "subject", msg.Subject, "error", err)
 		writeJSON(w, http.StatusBadGateway, responsePayload{Error: "dispatch failed"})
 		return
 	}

@@ -11,33 +11,30 @@ import (
 	"testing"
 )
 
-type errReader struct{}
-
-func (e *errReader) Read(_ []byte) (int, error) {
-	return 0, errors.New("read simulation error")
-}
-
-func (e *errReader) Close() error {
-	return nil
-}
-
-type errCloser struct {
-	io.Reader
-}
-
-func (e *errCloser) Close() error {
-	return errors.New("close simulation error")
-}
-
 func TestMatrixSender_Name(t *testing.T) {
-	sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "token123", "Site")
-	if sender.Name() != "matrix" {
-		t.Fatalf("expected Name 'matrix', got %q", sender.Name())
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "matrix empty fallback", input: "", want: "matrix"},
+		{name: "matrix whitespace fallback", input: "\t  ", want: "matrix"},
+		{name: "matrix custom name", input: "matrix-marketing", want: "matrix-marketing"},
+		{name: "matrix trimmed name", input: "  matrix-ops  ", want: "matrix-ops"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewMatrixSender(tt.input, "https://matrix.example.com", "!room:example.com", "token123", "Site")
+			if got := s.Name(); got != tt.want {
+				t.Fatalf("Name() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
 func TestMatrixSender_FormatMessage(t *testing.T) {
-	sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "token123", "Site Alpha")
+	sender := NewMatrixSender("", "https://matrix.example.com", "!room:example.com", "token123", "Site Alpha")
 
 	tests := []struct {
 		name      string
@@ -179,7 +176,7 @@ func TestMatrixSender_UploadMedia_EdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sender := NewMatrixSender("https://matrix.example.net", "!room:example.net", "token456", "Site Beta")
+			sender := NewMatrixSender("", "https://matrix.example.net", "!room:example.net", "token456", "Site Beta")
 			sender.client = &http.Client{Transport: roundTripFunc(tt.mockResp)}
 
 			_, err := sender.uploadMedia(context.Background(), tt.att, []byte("payload"))
@@ -233,7 +230,7 @@ func TestMatrixSender_SendFile_EdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sender := NewMatrixSender("https://matrix.example.org", "!room:example.org", "token789", "Site Gamma")
+			sender := NewMatrixSender("", "https://matrix.example.org", "!room:example.org", "token789", "Site Gamma")
 			sender.client = &http.Client{Transport: roundTripFunc(tt.mockResp)}
 
 			err := sender.sendFile(context.Background(), tt.att)
@@ -242,43 +239,6 @@ func TestMatrixSender_SendFile_EdgeCases(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestMatrixSender_HandleResponse_EdgeCases(t *testing.T) {
-	sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "token123", "Site Delta")
-
-	t.Run("body_read_error", func(t *testing.T) {
-		resp := &http.Response{
-			StatusCode: http.StatusInternalServerError,
-			Body:       &errReader{},
-		}
-		err := sender.handleResponse(resp, nil)
-		if err == nil || !strings.Contains(err.Error(), "unable to read response") {
-			t.Fatalf("expected read error fallback, got %v", err)
-		}
-	})
-
-	t.Run("close_error_on_status_ok", func(t *testing.T) {
-		resp := &http.Response{
-			StatusCode: http.StatusOK,
-			Body:       &errCloser{Reader: strings.NewReader("ok body")},
-		}
-		err := sender.handleResponse(resp, nil)
-		if err == nil || !strings.Contains(err.Error(), "close matrix response") {
-			t.Fatalf("expected close error on OK status, got %v", err)
-		}
-	})
-
-	t.Run("close_error_on_status_error", func(t *testing.T) {
-		resp := &http.Response{
-			StatusCode: http.StatusBadRequest,
-			Body:       &errCloser{Reader: strings.NewReader("bad request")},
-		}
-		err := sender.handleResponse(resp, nil)
-		if err == nil || !strings.Contains(err.Error(), "close simulation error") {
-			t.Fatalf("expected close error on bad status, got %v", err)
-		}
-	})
 }
 
 func TestMatrixSender_Send_ErrorBranches(t *testing.T) {
@@ -291,7 +251,7 @@ func TestMatrixSender_Send_ErrorBranches(t *testing.T) {
 			}, nil
 		})
 
-		sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "token123", "Site Epsilon")
+		sender := NewMatrixSender("", "https://matrix.example.com", "!room:example.com", "token123", "Site Epsilon")
 		sender.client = &http.Client{Transport: mockTransport}
 
 		msg := &Message{
@@ -320,7 +280,7 @@ func TestMatrixSender_Send_ErrorBranches(t *testing.T) {
 			}, nil
 		})
 
-		sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "token123", "Site Zeta")
+		sender := NewMatrixSender("", "https://matrix.example.com", "!room:example.com", "token123", "Site Zeta")
 		sender.client = &http.Client{Transport: mockTransport}
 
 		msg := &Message{
@@ -349,7 +309,7 @@ func TestMatrixSender_ExecuteWithRetry_ContextCancelled(t *testing.T) {
 			return nil, errors.New("network down")
 		})
 
-		sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "token123", "Site Eta")
+		sender := NewMatrixSender("", "https://matrix.example.com", "!room:example.com", "token123", "Site Eta")
 		sender.client = &http.Client{Transport: mockTransport}
 
 		err := sender.sendTextMessage(ctx, "plain", "formatted")
@@ -369,7 +329,7 @@ func TestMatrixSender_ExecuteWithRetry_ContextCancelled(t *testing.T) {
 			}, nil
 		})
 
-		sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "token123", "Site Theta")
+		sender := NewMatrixSender("", "https://matrix.example.com", "!room:example.com", "token123", "Site Theta")
 		sender.client = &http.Client{Transport: mockTransport}
 
 		err := sender.sendTextMessage(ctx, "plain", "formatted")
@@ -393,7 +353,7 @@ func TestMatrixSender_ExecuteWithRetry_TransportRetrySuccess(t *testing.T) {
 		}, nil
 	})
 
-	sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "token123", "Site Iota")
+	sender := NewMatrixSender("", "https://matrix.example.com", "!room:example.com", "token123", "Site Iota")
 	sender.client = &http.Client{Transport: mockTransport}
 
 	err := sender.sendTextMessage(context.Background(), "plain text", "formatted text")
@@ -406,7 +366,7 @@ func TestMatrixSender_ExecuteWithRetry_TransportRetrySuccess(t *testing.T) {
 }
 
 func TestMatrixSender_RequestCreationErrors(t *testing.T) {
-	badSender := NewMatrixSender("https://matrix.example.com/bad\x7fpath", "!room:example.com", "token123", "Site Kappa")
+	badSender := NewMatrixSender("", "https://matrix.example.com/bad\x7fpath", "!room:example.com", "token123", "Site Kappa")
 	ctx := context.Background()
 
 	if err := badSender.sendTextMessage(ctx, "plain", "formatted"); err == nil {
@@ -443,7 +403,7 @@ func TestMatrixSender_SendTextMessage_MarshalFailure(t *testing.T) {
 	defer func() { jsonMarshal = origMarshal }()
 	jsonMarshal = mockFailingMarshal
 
-	sender := NewMatrixSender("https://lambda.example.net", "!room:example.net", "token-lambda", "Site Lambda")
+	sender := NewMatrixSender("", "https://lambda.example.net", "!room:example.net", "token-lambda", "Site Lambda")
 	err := sender.sendTextMessage(context.Background(), "plain text", "formatted text")
 	if err == nil || !strings.Contains(err.Error(), "marshal matrix message") {
 		t.Fatalf("expected marshal matrix message error, got %v", err)
@@ -451,7 +411,7 @@ func TestMatrixSender_SendTextMessage_MarshalFailure(t *testing.T) {
 }
 
 func TestMatrixSender_SendFile_MarshalFailure(t *testing.T) {
-	sender := NewMatrixSender("https://mu.example.org", "!room:example.org", "token-mu", "Site Mu")
+	sender := NewMatrixSender("", "https://mu.example.org", "!room:example.org", "token-mu", "Site Mu")
 	sender.client = &http.Client{
 		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{
@@ -479,7 +439,7 @@ func TestMatrixSender_SendFile_MarshalFailure(t *testing.T) {
 }
 
 func TestMatrixSender_SendFile_RequestCreationFailure(t *testing.T) {
-	sender := NewMatrixSender("https://nu.example.net", "!room:example.net", "token-nu", "Site Nu")
+	sender := NewMatrixSender("", "https://nu.example.net", "!room:example.net", "token-nu", "Site Nu")
 	sender.client = &http.Client{
 		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{
@@ -506,16 +466,21 @@ func TestMatrixSender_SendFile_RequestCreationFailure(t *testing.T) {
 	}
 }
 
-func TestMatrixSender_ExecuteWithRetry_ZeroAttempts(t *testing.T) {
-	origMaxAttempts := defaultMaxAttempts
-	defer func() { defaultMaxAttempts = origMaxAttempts }()
-	defaultMaxAttempts = 0
+func TestMatrixSender_ErrorRedactsEndpointAndRoom(t *testing.T) {
+	baseURL := "https://matrix-private.example.com"
+	roomID := "!privateRoomId:matrix-private.example.com"
+	s := NewMatrixSender("matrix-redact", baseURL, roomID, "tok-redact", "Site Redact")
+	s.client = &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
+	}
 
-	sender := NewMatrixSender("https://xi.example.org", "!room:example.org", "token-xi", "Site Xi")
-	err := sender.executeWithRetry(context.Background(), func() (*http.Request, error) {
-		return http.NewRequestWithContext(context.Background(), http.MethodGet, "https://target.example.org", http.NoBody)
-	})
-	if err == nil || !strings.Contains(err.Error(), "matrix request failed with unknown error") {
-		t.Fatalf("expected unknown error on zero attempts, got %v", err)
+	err := s.sendTextMessage(context.Background(), "plain", "formatted")
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected wrapped context.DeadlineExceeded, got %v", err)
+	}
+	if strings.Contains(err.Error(), baseURL) || strings.Contains(err.Error(), "privateRoomId") {
+		t.Fatalf("error leaked matrix endpoint or room id: %v", err)
 	}
 }

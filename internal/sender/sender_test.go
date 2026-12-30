@@ -3,10 +3,14 @@ package sender
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -71,7 +75,7 @@ func TestMatrixSender_Send(t *testing.T) {
 		}
 	})
 
-	sender := NewMatrixSender("https://matrix.example.com", "!room:example.com", "accesstoken123", "Matrix Site")
+	sender := NewMatrixSender("", "https://matrix.example.com", "!room:example.com", "accesstoken123", "Matrix Site")
 	sender.client = &http.Client{Transport: mockTransport}
 
 	msg := &Message{
@@ -115,7 +119,7 @@ func TestNtfySender_Send(t *testing.T) {
 		}, nil
 	})
 
-	sender := NewNtfySender("https://ntfy.example.org", "alerts", "token123", "Ntfy Site")
+	sender := NewNtfySender("", "https://ntfy.example.org", "alerts", "token123", "Ntfy Site")
 	sender.client = &http.Client{Transport: mockTransport}
 
 	msg := &Message{
@@ -296,5 +300,96 @@ func TestMessage_UniqueRecipients(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSanitizeHTTPError(t *testing.T) {
+	inner := errors.New("connection refused")
+	tests := []struct {
+		err     error
+		name    string
+		want    string
+		wantNot string
+	}{
+		{
+			name:    "url error unwraps inner error without url",
+			err:     &url.Error{Op: "Post", URL: "https://api.example.com/bot123456:SECRET/sendMessage", Err: inner},
+			want:    "connection refused",
+			wantNot: "123456:SECRET",
+		},
+		{
+			name:    "url error with nil inner error returns generic message",
+			err:     &url.Error{Op: "Post", URL: "https://ntfy.example.org/private-topic"},
+			want:    "http request failed",
+			wantNot: "private-topic",
+		},
+		{
+			name: "non url error passes through unchanged",
+			err:  inner,
+			want: "connection refused",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := sanitizeHTTPError(tt.err)
+			if got == nil || got.Error() != tt.want {
+				t.Fatalf("sanitizeHTTPError() = %v, want %q", got, tt.want)
+			}
+			if tt.wantNot != "" && strings.Contains(got.Error(), tt.wantNot) {
+				t.Fatalf("sanitizeHTTPError() leaked %q in %q", tt.wantNot, got.Error())
+			}
+		})
+	}
+}
+
+type fakeNetError struct {
+	msg     string
+	timeout bool
+}
+
+func (e fakeNetError) Error() string   { return e.msg }
+func (e fakeNetError) Timeout() bool   { return e.timeout }
+func (e fakeNetError) Temporary() bool { return false }
+
+func TestIsTimeoutError(t *testing.T) {
+	tests := []struct {
+		err  error
+		name string
+		want bool
+	}{
+		{name: "context deadline exceeded", err: context.DeadlineExceeded, want: true},
+		{name: "os deadline exceeded", err: os.ErrDeadlineExceeded, want: true},
+		{name: "net timeout error", err: fakeNetError{msg: "dial timeout", timeout: true}, want: true},
+		{name: "net non-timeout error", err: fakeNetError{msg: "connection reset", timeout: false}, want: false},
+		{name: "generic error", err: errors.New("auth failed"), want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsTimeoutError(tt.err); got != tt.want {
+				t.Fatalf("IsTimeoutError(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewDefaultHTTPClient_Hardened(t *testing.T) {
+	client := newDefaultHTTPClient()
+	if client.Timeout != defaultHTTPTimeout {
+		t.Fatalf("Timeout = %v, want %v", client.Timeout, defaultHTTPTimeout)
+	}
+	if err := client.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect error = %v, want %v", err, http.ErrUseLastResponse)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport type = %T, want *http.Transport", client.Transport)
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("expected TLS MinVersion >= TLS 1.2, got %+v", tr.TLSClientConfig)
+	}
+	if tr.TLSHandshakeTimeout != defaultHTTPTLSHandshakeTimeout || tr.ResponseHeaderTimeout != defaultHTTPResponseHeaderTimeout {
+		t.Fatalf("unexpected transport timeouts: tls=%v header=%v", tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout)
 	}
 }

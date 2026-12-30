@@ -21,8 +21,9 @@ import (
 )
 
 type mockSender struct {
-	name     string
+	sendFunc func(context.Context, *sender.Message, bool) error
 	err      error
+	name     string
 	received []*sender.Message
 	mu       sync.Mutex
 }
@@ -35,11 +36,16 @@ func (m *mockSender) Name() string {
 	return m.name
 }
 
-func (m *mockSender) Send(_ context.Context, msg *sender.Message, _ bool) error {
+func (m *mockSender) Send(ctx context.Context, msg *sender.Message, sendAttachments bool) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.received = append(m.received, msg)
-	return m.err
+	fn := m.sendFunc
+	err := m.err
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, msg, sendAttachments)
+	}
+	return err
 }
 
 func (m *mockSender) calls() int {

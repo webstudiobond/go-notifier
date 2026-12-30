@@ -3,12 +3,78 @@ package sender
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/mail"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 )
+
+const (
+	smtpSenderName                   = "smtp"
+	defaultHTTPTimeout               = 30 * time.Second
+	defaultHTTPDialTimeout           = 10 * time.Second
+	defaultHTTPKeepAlive             = 30 * time.Second
+	defaultHTTPIdleConnTimeout       = 90 * time.Second
+	defaultHTTPTLSHandshakeTimeout   = 10 * time.Second
+	defaultHTTPResponseHeaderTimeout = 15 * time.Second
+	defaultHTTPExpectContinueTimeout = time.Second
+	defaultHTTPMaxIdleConns          = 20
+	defaultHTTPMaxIdleConnsPerHost   = 4
+)
+
+func rejectRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func newDefaultHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   defaultHTTPDialTimeout,
+		KeepAlive: defaultHTTPKeepAlive,
+	}
+	return &http.Client{
+		Timeout:       defaultHTTPTimeout,
+		CheckRedirect: rejectRedirect,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          defaultHTTPMaxIdleConns,
+			MaxIdleConnsPerHost:   defaultHTTPMaxIdleConnsPerHost,
+			IdleConnTimeout:       defaultHTTPIdleConnTimeout,
+			TLSHandshakeTimeout:   defaultHTTPTLSHandshakeTimeout,
+			ResponseHeaderTimeout: defaultHTTPResponseHeaderTimeout,
+			ExpectContinueTimeout: defaultHTTPExpectContinueTimeout,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		},
+	}
+}
+
+func sanitizeHTTPError(err error) error {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		if urlErr.Err != nil {
+			return urlErr.Err
+		}
+		return errors.New("http request failed")
+	}
+	return err
+}
+
+// IsTimeoutError reports whether err represents a context, I/O, or network timeout.
+func IsTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok {
+		return netErr.Timeout()
+	}
+	return false
+}
 
 func defaultRetryDelay(attempt int) time.Duration {
 	return time.Duration(attempt+1) * 200 * time.Millisecond
@@ -98,6 +164,13 @@ func ExtractEmailAddress(raw string) string {
 		return strings.TrimSpace(parsed.Address)
 	}
 	return trimmed
+}
+
+func normalizeSenderName(name, fallback string) string {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		return trimmed
+	}
+	return fallback
 }
 
 // Sender defines the contract implemented by each notification channel.

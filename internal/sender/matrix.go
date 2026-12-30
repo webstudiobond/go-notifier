@@ -10,16 +10,18 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/webstudiobond/go-notifier/internal/config"
 )
 
 // MatrixSender dispatches notifications and media events to Matrix homeservers.
 type MatrixSender struct {
 	client      *http.Client
+	name        string
 	baseURL     string
 	roomID      string
 	accessToken string
@@ -51,11 +53,10 @@ type matrixUploadResponse struct {
 }
 
 // NewMatrixSender creates an initialized MatrixSender driver.
-func NewMatrixSender(baseURL, roomID, accessToken, siteName string) *MatrixSender {
+func NewMatrixSender(name, baseURL, roomID, accessToken, siteName string) *MatrixSender {
 	return &MatrixSender{
-		client: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		client:      newDefaultHTTPClient(),
+		name:        normalizeSenderName(name, config.ChannelTypeMatrix),
 		baseURL:     strings.TrimRight(baseURL, "/"),
 		roomID:      roomID,
 		accessToken: accessToken,
@@ -65,7 +66,7 @@ func NewMatrixSender(baseURL, roomID, accessToken, siteName string) *MatrixSende
 
 // Name returns the driver identifier.
 func (s *MatrixSender) Name() string {
-	return "matrix"
+	return s.name
 }
 
 // Send formats and delivers text messages and optional files to Matrix.
@@ -133,7 +134,7 @@ func (s *MatrixSender) generateTxnID() string {
 func (s *MatrixSender) sendTextMessage(ctx context.Context, plain, formatted string) error {
 	txnID := s.generateTxnID()
 	encodedRoom := url.PathEscape(s.roomID)
-	endpoint := fmt.Sprintf("%s/_matrix/client/v3/rooms/%s/send/m.room.message/%s", s.baseURL, encodedRoom, txnID)
+	endpoint := fmt.Sprintf("%s/_matrix/client/v3/rooms/%s/send/m.room.message/%s", s.baseURL, encodedRoom, url.PathEscape(txnID))
 
 	payload := matrixTextMessage{
 		MsgType:       "m.text",
@@ -147,10 +148,10 @@ func (s *MatrixSender) sendTextMessage(ctx context.Context, plain, formatted str
 		return fmt.Errorf("marshal matrix message: %w", err)
 	}
 
-	return s.executeWithRetry(ctx, func() (*http.Request, error) {
-		req, err := newHTTPRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(raw))
+	return executeHTTPRetry(ctx, s.client, config.ChannelTypeMatrix, func() (*http.Request, error) {
+		req, err := newSanitizedRequest(ctx, http.MethodPut, endpoint, "matrix", bytes.NewReader(raw))
 		if err != nil {
-			return nil, fmt.Errorf("create matrix request: %w", err)
+			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+s.accessToken)
 		req.Header.Set("Content-Type", "application/json")
@@ -167,10 +168,10 @@ func (s *MatrixSender) uploadMedia(ctx context.Context, att Attachment, data []b
 	}
 
 	var contentURI string
-	err := s.executeWithRetry(ctx, func() (*http.Request, error) {
-		req, err := newHTTPRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	err := executeHTTPRetry(ctx, s.client, config.ChannelTypeMatrix, func() (*http.Request, error) {
+		req, err := newSanitizedRequest(ctx, http.MethodPost, endpoint, "matrix media upload", bytes.NewReader(data))
 		if err != nil {
-			return nil, fmt.Errorf("create matrix media upload request: %w", err)
+			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+s.accessToken)
 		req.Header.Set("Content-Type", mimeType)
@@ -205,7 +206,7 @@ func (s *MatrixSender) sendFile(ctx context.Context, att Attachment) error {
 
 	txnID := s.generateTxnID()
 	encodedRoom := url.PathEscape(s.roomID)
-	endpoint := fmt.Sprintf("%s/_matrix/client/v3/rooms/%s/send/m.room.message/%s", s.baseURL, encodedRoom, txnID)
+	endpoint := fmt.Sprintf("%s/_matrix/client/v3/rooms/%s/send/m.room.message/%s", s.baseURL, encodedRoom, url.PathEscape(txnID))
 
 	payload := matrixFileMessage{
 		MsgType:  "m.file",
@@ -223,76 +224,13 @@ func (s *MatrixSender) sendFile(ctx context.Context, att Attachment) error {
 		return fmt.Errorf("marshal matrix file message: %w", err)
 	}
 
-	return s.executeWithRetry(ctx, func() (*http.Request, error) {
-		req, err := newHTTPRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(raw))
+	return executeHTTPRetry(ctx, s.client, config.ChannelTypeMatrix, func() (*http.Request, error) {
+		req, err := newSanitizedRequest(ctx, http.MethodPut, endpoint, "matrix file event", bytes.NewReader(raw))
 		if err != nil {
-			return nil, fmt.Errorf("create matrix file event request: %w", err)
+			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+s.accessToken)
 		req.Header.Set("Content-Type", "application/json")
 		return req, nil
 	})
-}
-
-func (s *MatrixSender) handleResponse(resp *http.Response, successHooks []func([]byte) error) error {
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		body = []byte("unable to read response")
-	}
-
-	closeErr := resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		for _, hook := range successHooks {
-			if hookErr := hook(body); hookErr != nil {
-				return hookErr
-			}
-		}
-		if closeErr != nil {
-			return fmt.Errorf("close matrix response: %w", closeErr)
-		}
-		return nil
-	}
-
-	if closeErr != nil {
-		return fmt.Errorf("matrix returned status %d: %s (close: %w)", resp.StatusCode, string(body), closeErr)
-	}
-	return fmt.Errorf("matrix returned status %d: %s", resp.StatusCode, string(body))
-}
-
-func (s *MatrixSender) executeWithRetry(ctx context.Context, reqFactory func() (*http.Request, error), successHooks ...func([]byte) error) error {
-	var lastErr error
-	for attempt := range defaultMaxAttempts {
-		req, err := reqFactory()
-		if err != nil {
-			return err
-		}
-
-		resp, err := s.client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("matrix request failed: %w", err)
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("context cancelled during retry: %w", ctx.Err())
-			case <-time.After(retryDelay(attempt)):
-				continue
-			}
-		}
-
-		resErr := s.handleResponse(resp, successHooks)
-		if resErr == nil {
-			return nil
-		}
-		lastErr = resErr
-
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("context cancelled during retry: %w", ctx.Err())
-		case <-time.After(retryDelay(attempt)):
-		}
-	}
-
-	if lastErr == nil {
-		return errors.New("matrix request failed with unknown error")
-	}
-	return lastErr
 }

@@ -4,17 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"strings"
-	"time"
+
+	"github.com/webstudiobond/go-notifier/internal/config"
 )
 
 // NtfySender dispatches notifications to ntfy instances.
 type NtfySender struct {
 	client   *http.Client
+	name     string
 	baseURL  string
 	topic    string
 	token    string
@@ -22,11 +23,10 @@ type NtfySender struct {
 }
 
 // NewNtfySender creates an initialized NtfySender driver.
-func NewNtfySender(baseURL, topic, token, siteName string) *NtfySender {
+func NewNtfySender(name, baseURL, topic, token, siteName string) *NtfySender {
 	return &NtfySender{
-		client: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		client:   newDefaultHTTPClient(),
+		name:     normalizeSenderName(name, config.ChannelTypeNtfy),
 		baseURL:  strings.TrimRight(baseURL, "/"),
 		topic:    topic,
 		token:    token,
@@ -36,7 +36,7 @@ func NewNtfySender(baseURL, topic, token, siteName string) *NtfySender {
 
 // Name returns the driver identifier.
 func (s *NtfySender) Name() string {
-	return "ntfy"
+	return s.name
 }
 
 // Send delivers notification messages and optional attachments to ntfy.
@@ -61,15 +61,24 @@ func (s *NtfySender) Send(ctx context.Context, msg *Message, sendAttachments boo
 	return nil
 }
 
-func (s *NtfySender) sendTextMessage(ctx context.Context, title, content string) error {
-	endpoint := fmt.Sprintf("%s/%s", s.baseURL, s.topic)
+func encodeHTTPHeader(value string) string {
+	encoded := encodeMIMEHeader(sanitizeHeaderValue(value))
+	return strings.ReplaceAll(encoded, "\r\n ", " ")
+}
 
-	return s.executeWithRetry(ctx, func() (*http.Request, error) {
-		req, err := newHTTPRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(content))
+func (s *NtfySender) topicEndpoint() string {
+	return s.baseURL + "/" + url.PathEscape(s.topic)
+}
+
+func (s *NtfySender) sendTextMessage(ctx context.Context, title, content string) error {
+	endpoint := s.topicEndpoint()
+
+	return executeHTTPRetry(ctx, s.client, config.ChannelTypeNtfy, func() (*http.Request, error) {
+		req, err := newSanitizedRequest(ctx, http.MethodPost, endpoint, "ntfy", strings.NewReader(content))
 		if err != nil {
-			return nil, fmt.Errorf("create ntfy request: %w", err)
+			return nil, err
 		}
-		req.Header.Set("Title", title)
+		req.Header.Set("Title", encodeHTTPHeader(title))
 		if s.token != "" {
 			req.Header.Set("Authorization", "Bearer "+s.token)
 		}
@@ -83,69 +92,18 @@ func (s *NtfySender) sendFile(ctx context.Context, title string, att Attachment)
 		return fmt.Errorf("decode ntfy attachment %s: %w", att.Filename, err)
 	}
 
-	endpoint := fmt.Sprintf("%s/%s", s.baseURL, s.topic)
+	endpoint := s.topicEndpoint()
 
-	return s.executeWithRetry(ctx, func() (*http.Request, error) {
-		req, err := newHTTPRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	return executeHTTPRetry(ctx, s.client, config.ChannelTypeNtfy, func() (*http.Request, error) {
+		req, err := newSanitizedRequest(ctx, http.MethodPost, endpoint, "ntfy file", bytes.NewReader(data))
 		if err != nil {
-			return nil, fmt.Errorf("create ntfy file request: %w", err)
+			return nil, err
 		}
-		req.Header.Set("Title", fmt.Sprintf("%s: %s", title, att.Filename))
-		req.Header.Set("Filename", att.Filename)
+		req.Header.Set("Title", encodeHTTPHeader(fmt.Sprintf("%s: %s", title, att.Filename)))
+		req.Header.Set("Filename", encodeHTTPHeader(att.Filename))
 		if s.token != "" {
 			req.Header.Set("Authorization", "Bearer "+s.token)
 		}
 		return req, nil
 	})
-}
-
-func (s *NtfySender) executeWithRetry(ctx context.Context, reqFactory func() (*http.Request, error)) error {
-	var lastErr error
-	for attempt := range defaultMaxAttempts {
-		req, err := reqFactory()
-		if err != nil {
-			return err
-		}
-
-		resp, err := s.client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("ntfy request failed: %w", err)
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("context cancelled during retry: %w", ctx.Err())
-			case <-time.After(retryDelay(attempt)):
-				continue
-			}
-		}
-
-		body, readErr := io.ReadAll(resp.Body)
-		if readErr != nil {
-			body = []byte("unable to read response")
-		}
-
-		closeErr := resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			if closeErr != nil {
-				return fmt.Errorf("close ntfy response: %w", closeErr)
-			}
-			return nil
-		}
-
-		if closeErr != nil {
-			lastErr = fmt.Errorf("ntfy returned status %d: %s (close: %w)", resp.StatusCode, string(body), closeErr)
-		} else {
-			lastErr = fmt.Errorf("ntfy returned status %d: %s", resp.StatusCode, string(body))
-		}
-
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("context cancelled during retry: %w", ctx.Err())
-		case <-time.After(retryDelay(attempt)):
-		}
-	}
-
-	if lastErr == nil {
-		return errors.New("ntfy request failed with unknown error")
-	}
-	return lastErr
 }

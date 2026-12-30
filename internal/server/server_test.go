@@ -41,6 +41,62 @@ func TestNewServer_SocketPath(t *testing.T) {
 func TestNewServer_AttachmentLimit(t *testing.T) {
 	assertEqual(t, "max MB", NewServer("", testConfig(7), nil, nil).maxMB, 7)
 	assertEqual(t, "nil config max MB", NewServer("", nil, nil, nil).maxMB, 0)
+	assertEqual(t, "dispatch timeout", NewServer("", testConfig(0), nil, nil).dispatchTimeout, 12*time.Second)
+}
+
+func TestServer_HandleNotify_DispatchTimeout(t *testing.T) {
+	var sawDeadline bool
+	smtp := newMockSender("smtp", nil)
+	smtp.sendFunc = func(ctx context.Context, _ *sender.Message, _ bool) error {
+		_, sawDeadline = ctx.Deadline()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	cfg := testConfig(0)
+	r := router.NewRouter(cfg, smtp, nil)
+	srv := NewServer("", cfg, r, ratelimit.NewLimiter(10, 10))
+	srv.dispatchTimeout = 25 * time.Millisecond
+
+	start := time.Now()
+	rec := postNotify(srv, "/notify", `{"to":["timeout@alpha.example"],"subject":"Slow","body_text":"Wait"}`)
+	elapsed := time.Since(start)
+
+	assertEqual(t, "status", rec.Code, http.StatusBadGateway)
+	assertEqual(t, "error", decodeResponse(t, rec).Error, "dispatch failed")
+	assertEqual(t, "deadline passed", sawDeadline, true)
+	assertEqual(t, "prompt timeout", elapsed < time.Second, true)
+}
+
+func TestServer_HandleNotify_NilRouterAndZeroTimeout(t *testing.T) {
+	srv := NewServer("", testConfig(0), nil, ratelimit.NewLimiter(10, 10))
+	srv.dispatchTimeout = 0
+
+	assertEqual(t, "effective dispatch timeout", srv.effectiveDispatchTimeout(), defaultDispatchTimeout)
+
+	rec := postNotify(srv, "/notify", `{"to":["nilrouter@alpha.example"],"subject":"Check","body_text":"Body"}`)
+	assertEqual(t, "status", rec.Code, http.StatusBadGateway)
+	assertEqual(t, "error", decodeResponse(t, rec).Error, "dispatch failed")
+}
+
+func TestServer_HandleNotify_DispatchErrorRedactsErrorLog(t *testing.T) {
+	marker := "secret-relay.example:587 rcpt=victim@hidden.example"
+	smtp := newMockSender("smtp", errors.New(marker))
+	cfg := testConfig(0)
+	r := router.NewRouter(cfg, smtp, nil)
+	srv := NewServer("", cfg, r, ratelimit.NewLimiter(10, 10))
+
+	errorLogs := captureLogs(t, slog.LevelError)
+	rec := postNotify(srv, "/notify", `{"to":["victim@hidden.example"],"subject":"Notice","body_text":"Body"}`)
+	assertEqual(t, "status", rec.Code, http.StatusBadGateway)
+	assertEqual(t, "error log contains timed_out", strings.Contains(errorLogs.String(), `"timed_out":false`), true)
+	assertEqual(t, "error log leaks marker", strings.Contains(errorLogs.String(), "secret-relay.example"), false)
+	assertEqual(t, "error log leaks victim", strings.Contains(errorLogs.String(), "victim@hidden.example"), false)
+
+	debugLogs := captureLogs(t, slog.LevelDebug)
+	rec2 := postNotify(srv, "/notify", `{"to":["victim@hidden.example"],"subject":"Notice","body_text":"Body"}`)
+	assertEqual(t, "debug status", rec2.Code, http.StatusBadGateway)
+	assertEqual(t, "debug log contains detail", strings.Contains(debugLogs.String(), "secret-relay.example"), true)
 }
 
 func TestServer_HandleHealthz(t *testing.T) {

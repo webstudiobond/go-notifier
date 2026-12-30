@@ -138,11 +138,11 @@ func buildChannelSenders(cfg *config.Config) map[string]sender.Sender {
 		ch := cfg.Channels[name]
 		switch ch.Type {
 		case config.ChannelTypeTelegram:
-			channels[name] = sender.NewTelegramSender(ch.Telegram.BotToken, ch.Telegram.ChatID, cfg.SiteName)
+			channels[name] = sender.NewTelegramSender(name, ch.Telegram.BotToken, ch.Telegram.ChatID, cfg.SiteName)
 		case config.ChannelTypeMatrix:
-			channels[name] = sender.NewMatrixSender(ch.Matrix.URL, ch.Matrix.RoomID, ch.Matrix.AccessToken, cfg.SiteName)
+			channels[name] = sender.NewMatrixSender(name, ch.Matrix.URL, ch.Matrix.RoomID, ch.Matrix.AccessToken, cfg.SiteName)
 		case config.ChannelTypeNtfy:
-			channels[name] = sender.NewNtfySender(ch.Ntfy.URL, ch.Ntfy.Topic, ch.Ntfy.Token, cfg.SiteName)
+			channels[name] = sender.NewNtfySender(name, ch.Ntfy.URL, ch.Ntfy.Topic, ch.Ntfy.Token, cfg.SiteName)
 		default:
 			continue
 		}
@@ -166,8 +166,12 @@ func defaultRun(configPath, socketPath string) error {
 		"routing_groups_count", len(cfg.Routing),
 	)
 
-	smtpSender := sender.NewSMTPSender(&cfg.SMTP.Primary, cfg.SiteName)
-	slog.Info("smtp sender enabled")
+	var smtpSender sender.Sender = sender.NewSMTPSender(&cfg.SMTP.Primary, cfg.SiteName)
+	if cfg.SMTP.Backup != nil {
+		backupSender := sender.NewSMTPSender(cfg.SMTP.Backup, cfg.SiteName)
+		smtpSender = sender.NewFailoverSMTPSender(smtpSender, backupSender)
+	}
+	slog.Info("smtp sender enabled", "failover_enabled", cfg.SMTP.Backup != nil)
 
 	channels := buildChannelSenders(cfg)
 	limiter := ratelimit.NewLimiter(cfg.RateLimitPerMinute, cfg.BurstLimit)

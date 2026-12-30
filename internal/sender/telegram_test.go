@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 type tgStepWriter struct {
@@ -50,9 +52,24 @@ func mockStep5MultipartWriter(_ io.Writer) *multipart.Writer {
 }
 
 func TestTelegramSender_Name(t *testing.T) {
-	sender := NewTelegramSender("123456:ABCdef", "-100123456", "Site Alpha")
-	if got := sender.Name(); got != "telegram" {
-		t.Fatalf("expected Name %q, got %q", "telegram", got)
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "telegram empty fallback", input: "", want: "telegram"},
+		{name: "telegram whitespace fallback", input: "  \t ", want: "telegram"},
+		{name: "telegram custom name", input: "tg-sales", want: "tg-sales"},
+		{name: "telegram trimmed name", input: "  tg-ops  ", want: "tg-ops"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewTelegramSender(tt.input, "123456:ABCdef", "-100123456", "Site Alpha")
+			if got := s.Name(); got != tt.want {
+				t.Fatalf("Name() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -65,28 +82,28 @@ func TestTelegramSender_FormatMessage(t *testing.T) {
 		wantContain []string
 	}{
 		{
-			name:        "body_text_preferred",
-			subject:     "Subject Text",
-			bodyText:    "Body Text Plain",
+			name:        "body_text_preferred_and_escapes_html_and_underscores",
+			subject:     "Order from ivan_petrov@example.com",
+			bodyText:    "Details: <b>bold</b> & utm_source=mail",
 			bodyHTML:    "<p>Body HTML</p>",
-			wantContain: []string{"*Subject:* Subject Text", "Body Text Plain"},
+			wantContain: []string{"<b>Subject:</b> Order from ivan_petrov@example.com", "&lt;b&gt;bold&lt;/b&gt; &amp; utm_source=mail"},
 		},
 		{
-			name:        "body_html_fallback",
+			name:        "body_html_fallback_is_escaped",
 			subject:     "Subject HTML",
 			bodyText:    "",
 			bodyHTML:    "<p>Body HTML Fallback</p>",
-			wantContain: []string{"*Subject:* Subject HTML", "<p>Body HTML Fallback</p>"},
+			wantContain: []string{"<b>Subject:</b> Subject HTML", "&lt;p&gt;Body HTML Fallback&lt;/p&gt;"},
 		},
 		{
-			name:        "truncation_over_3500_characters",
-			subject:     "Long Subject",
-			bodyText:    strings.Repeat("a", 4000),
-			wantContain: []string{"\n...(truncated)"},
+			name:        "long_subject_and_cyrillic_body_truncate_safely",
+			subject:     strings.Repeat("Т", 300),
+			bodyText:    strings.Repeat("Я", 4200),
+			wantContain: []string{"...", "\n...(truncated)"},
 		},
 	}
 
-	sender := NewTelegramSender("123456:ABCdef", "-100123456", "Format Site")
+	sender := NewTelegramSender("", "123456:ABCdef", "-100123456", "Format Site")
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			msg := &Message{
@@ -95,12 +112,56 @@ func TestTelegramSender_FormatMessage(t *testing.T) {
 				BodyHTML: tt.bodyHTML,
 			}
 			formatted := sender.formatMessage(msg)
+			if !utf8.ValidString(formatted) {
+				t.Fatalf("formatted message contains invalid utf-8")
+			}
 			for _, exp := range tt.wantContain {
 				if !strings.Contains(formatted, exp) {
 					t.Fatalf("expected formatted message to contain %q, got:\n%s", exp, formatted)
 				}
 			}
 		})
+	}
+}
+
+func TestTelegramSender_SendTextMessage_UsesHTMLParseMode(t *testing.T) {
+	var gotPayload tgMessagePayload
+	s := NewTelegramSender("tg-html", "123456:ABCdef", "-100123456", "Site HTML")
+	s.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
+				t.Errorf("decode payload: %v", err)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	if err := s.sendTextMessage(context.Background(), "<b>hi</b>"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotPayload.ParseMode != "HTML" {
+		t.Fatalf("ParseMode = %q, want %q", gotPayload.ParseMode, "HTML")
+	}
+}
+
+func TestTelegramSender_FormatMessage_OversizedSiteName(t *testing.T) {
+	s := NewTelegramSender("tg-long-site", "123456:ABCdef", "-100123456", strings.Repeat("С", 320))
+	formatted := s.formatMessage(&Message{Subject: "Hi", BodyText: "Body"})
+	if !utf8.ValidString(formatted) {
+		t.Fatal("formatted message contains invalid utf-8")
+	}
+	if !strings.Contains(formatted, "...") {
+		t.Fatalf("expected truncated site name with ellipsis, got %s", formatted)
+	}
+	if got := truncateUTF16("text", 0); got != "" {
+		t.Fatalf("truncateUTF16(0) = %q, want empty", got)
+	}
+	if got := truncateUTF16("ok", 10); got != "ok" {
+		t.Fatalf("truncateUTF16(10) = %q, want %q", got, "ok")
 	}
 }
 
@@ -200,7 +261,7 @@ func TestTelegramSender_Send_Branches(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sender := NewTelegramSender("123456:ABCdef", "-100123456", "Site Branches")
+			sender := NewTelegramSender("", "123456:ABCdef", "-100123456", "Site Branches")
 			sender.client = &http.Client{Transport: tt.mockTransport}
 
 			msg := &Message{
@@ -254,7 +315,7 @@ func TestTelegramSender_SendTextMessage_Errors(t *testing.T) {
 				newHTTPRequestWithContext = tt.reqHook
 			}
 
-			sender := NewTelegramSender("123456:ABCdef", "-100123456", "Site Errors")
+			sender := NewTelegramSender("", "123456:ABCdef", "-100123456", "Site Errors")
 			err := sender.sendTextMessage(context.Background(), "Hello test")
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
@@ -322,7 +383,7 @@ func TestTelegramSender_SendDocument_Errors(t *testing.T) {
 				newHTTPRequestWithContext = tt.reqHook
 			}
 
-			sender := NewTelegramSender("123456:ABCdef", "-100123456", "Site Doc Errors")
+			sender := NewTelegramSender("", "123456:ABCdef", "-100123456", "Site Doc Errors")
 			err := sender.sendDocument(context.Background(), tt.att)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
@@ -331,196 +392,20 @@ func TestTelegramSender_SendDocument_Errors(t *testing.T) {
 	}
 }
 
-func TestTelegramSender_ExecuteWithRetry_TransportErrors(t *testing.T) {
-	tests := []struct {
-		reqFactory func() (*http.Request, error)
-		transport  roundTripFunc
-		name       string
-		wantErr    string
-		cancelCtx  bool
-	}{
-		{
-			reqFactory: func() (*http.Request, error) {
-				return nil, errors.New("simulated factory error")
-			},
-			name:    "reqFactory_error_returns_immediately",
-			wantErr: "simulated factory error",
-		},
-		{
-			name: "transport_retry_success",
-			transport: func() roundTripFunc {
-				var calls int
-				return roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-					calls++
-					if calls == 1 {
-						return nil, errors.New("simulated network glitch")
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
-						Header:     make(http.Header),
-					}, nil
-				})
-			}(),
-		},
-		{
-			name: "context_cancelled_during_transport_retry",
-			transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-				return nil, errors.New("network outage")
-			}),
-			cancelCtx: true,
-			wantErr:   "context cancelled during retry",
-		},
+func TestTelegramSender_ErrorRedactsBotToken(t *testing.T) {
+	token := "900000001:RedactedTestBotTokenValue000000001"
+	s := NewTelegramSender("tg-redact", token, "-100123456", "Site Redact")
+	s.client = &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			if tt.cancelCtx {
-				cancel()
-			}
-
-			sender := NewTelegramSender("123456:ABCdef", "-100123456", "Site Transport")
-			if tt.transport != nil {
-				sender.client = &http.Client{Transport: tt.transport}
-			}
-
-			reqFactory := tt.reqFactory
-			if reqFactory == nil {
-				reqFactory = func() (*http.Request, error) {
-					return http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.example.com", bytes.NewReader(nil))
-				}
-			}
-
-			err := sender.executeWithRetry(ctx, reqFactory)
-			if tt.wantErr == "" && err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
-				}
-			}
-		})
+	err := s.sendTextMessage(context.Background(), "hello")
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected wrapped context.DeadlineExceeded, got %v", err)
 	}
-}
-
-func TestTelegramSender_ExecuteWithRetry_ResponseErrors(t *testing.T) {
-	tests := []struct {
-		transport roundTripFunc
-		name      string
-		wantErr   string
-		cancelCtx bool
-	}{
-		{
-			name: "body_read_error",
-			transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusBadRequest,
-					Body:       &errReader{},
-					Header:     make(http.Header),
-				}, nil
-			}),
-			wantErr: "unable to read response",
-		},
-		{
-			name: "close_error_on_status_ok",
-			transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Body:       &errCloser{Reader: strings.NewReader(`{"ok":true}`)},
-					Header:     make(http.Header),
-				}, nil
-			}),
-			wantErr: "close telegram response",
-		},
-		{
-			name: "close_error_on_status_error",
-			transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusBadRequest,
-					Body:       &errCloser{Reader: strings.NewReader("bad input")},
-					Header:     make(http.Header),
-				}, nil
-			}),
-			wantErr: "(close: close simulation error)",
-		},
-		{
-			name: "status_error_retry_success",
-			transport: func() roundTripFunc {
-				var calls int
-				return roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-					calls++
-					if calls == 1 {
-						return &http.Response{
-							StatusCode: http.StatusBadGateway,
-							Body:       io.NopCloser(strings.NewReader("bad gateway")),
-							Header:     make(http.Header),
-						}, nil
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
-						Header:     make(http.Header),
-					}, nil
-				})
-			}(),
-		},
-		{
-			name: "context_cancelled_during_status_retry",
-			transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusBadGateway,
-					Body:       io.NopCloser(strings.NewReader("server busy")),
-					Header:     make(http.Header),
-				}, nil
-			}),
-			cancelCtx: true,
-			wantErr:   "context cancelled during retry",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			if tt.cancelCtx {
-				cancel()
-			}
-
-			sender := NewTelegramSender("123456:ABCdef", "-100123456", "Site Resp")
-			sender.client = &http.Client{Transport: tt.transport}
-
-			reqFactory := func() (*http.Request, error) {
-				return http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.example.com", bytes.NewReader(nil))
-			}
-
-			err := sender.executeWithRetry(ctx, reqFactory)
-			if tt.wantErr == "" && err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
-				}
-			}
-		})
-	}
-}
-
-func TestTelegramSender_ExecuteWithRetry_ZeroAttempts(t *testing.T) {
-	origMax := defaultMaxAttempts
-	defer func() { defaultMaxAttempts = origMax }()
-	defaultMaxAttempts = 0
-
-	sender := NewTelegramSender("123456:ABCdef", "-100123456", "Site Zero")
-	reqFactory := func() (*http.Request, error) {
-		return http.NewRequestWithContext(context.Background(), http.MethodPost, "https://api.telegram.example.com", bytes.NewReader(nil))
-	}
-
-	err := sender.executeWithRetry(context.Background(), reqFactory)
-	if err == nil || !strings.Contains(err.Error(), "telegram request failed with unknown error") {
-		t.Fatalf("expected unknown error, got %v", err)
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("error leaked telegram bot token: %v", err)
 	}
 }
