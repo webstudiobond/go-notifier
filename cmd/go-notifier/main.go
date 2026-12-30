@@ -157,7 +157,14 @@ func defaultRun(configPath, socketPath string) error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
-	slog.Info("configuration loaded", "config", cfg)
+	slog.Info(
+		"configuration loaded",
+		"site_name", cfg.SiteName,
+		"log_level", cfg.LogLevel,
+		"smtp_backup_enabled", cfg.SMTP.Backup != nil,
+		"channels_count", len(cfg.Channels),
+		"routing_groups_count", len(cfg.Routing),
+	)
 
 	smtpSender := sender.NewSMTPSender(&cfg.SMTP.Primary, cfg.SiteName)
 	slog.Info("smtp sender enabled")
