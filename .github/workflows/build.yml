@@ -6,6 +6,10 @@ on:
       - 'v*'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -24,9 +28,11 @@ jobs:
     steps:
       - name: Convert image name to lowercase
         id: prepare
+        env:
+          IMAGE_REPO: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
         run: |
-          IMAGE_BASE=$(echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
-          echo "image_base=${IMAGE_BASE}" >> "$GITHUB_OUTPUT"
+          image_base=$(printf '%s\n' "${IMAGE_REPO}" | tr '[:upper:]' '[:lower:]')
+          printf 'image_base=%s\n' "${image_base}" >> "${GITHUB_OUTPUT}"
 
       - name: Extract metadata
         id: meta
@@ -59,6 +65,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -77,7 +85,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: Dockerfile
+          file: ./Dockerfile
           push: true
           platforms: ${{ matrix.platform }}
           tags: ${{ needs.prepare.outputs.image_base }}:${{ github.ref_name }}${{ matrix.push_tag_suffix }}
@@ -91,10 +99,11 @@ jobs:
     name: Merge fat manifests
     needs: [prepare, build]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
+
     steps:
       - name: Log in to the Container registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -104,17 +113,19 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create fat manifest
+        env:
+          BASE: ${{ needs.prepare.outputs.image_base }}
+          VERSION: ${{ github.ref_name }}
+          TAGS: ${{ needs.prepare.outputs.tags }}
         run: |
-          BASE=${{ needs.prepare.outputs.image_base }}
-          VERSION=${{ github.ref_name }}
-
-          TAGS_ARGS=""
+          tag_args=()
           while IFS= read -r tag; do
-            if [ -n "$tag" ]; then
-              TAGS_ARGS="$TAGS_ARGS --tag $tag"
+            if [ -n "${tag}" ]; then
+              tag_args+=(--tag "${tag}")
             fi
-          done <<< "${{ needs.prepare.outputs.tags }}"
+          done <<< "${TAGS}"
 
-          docker buildx imagetools create $TAGS_ARGS \
+          docker buildx imagetools create \
+            "${tag_args[@]}" \
             "${BASE}:${VERSION}-amd64" \
             "${BASE}:${VERSION}-arm64"

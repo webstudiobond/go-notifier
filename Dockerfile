@@ -26,7 +26,4 @@ FROM scratch
 COPY --from=builder /out/etc /etc
 COPY --from=builder --chmod=0555 /bin/go-notifier /usr/bin/go-notifier
 
-ENV NOTIFY_SMTP_ENABLED=true \
-    NOTIFY_ADMIN_FILTER_REQUIRED=true
-
 ENTRYPOINT ["/usr/bin/go-notifier"]
