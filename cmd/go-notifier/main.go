@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -21,11 +23,8 @@ import (
 )
 
 const (
-	defaultMandatoryStoreDir = "/run/secrets"
-	defaultOptionalStoreDir  = "/etc/notifier/secrets"
-	defaultSocketPath        = "/var/run/sockets/notify/notify.sock"
-	healthcheckTimeout       = 3 * time.Second
-	shutdownTimeout          = 5 * time.Second
+	healthcheckTimeout = 3 * time.Second
+	shutdownTimeout    = 5 * time.Second
 )
 
 // Version indicates the binary build version injected via linker flags.
@@ -36,8 +35,8 @@ type serverRunner interface {
 	Shutdown(ctx context.Context) error
 }
 
-func defaultNewServer(cfg *config.Config, r *router.Router, limiter *ratelimit.Limiter) serverRunner {
-	return server.NewServer(cfg, r, limiter)
+func defaultNewServer(socketPath string, cfg *config.Config, r *router.Router, limiter *ratelimit.Limiter) serverRunner {
+	return server.NewServer(socketPath, cfg, r, limiter)
 }
 
 type contextDialer interface {
@@ -98,18 +97,9 @@ func isHealthcheckArg(arg string) bool {
 	return arg == "healthcheck" || arg == "-healthcheck" || arg == "--healthcheck"
 }
 
-func resolveHealthcheckSocket() string {
-	if len(os.Args) > 2 && os.Args[2] != "" {
-		return os.Args[2]
-	}
-	if envPath := os.Getenv("NOTIFY_SOCKET_PATH"); envPath != "" {
-		return envPath
-	}
-	return defaultSocketPath
-}
-
 var (
 	newServer     = defaultNewServer
+	runDaemon     = defaultRun
 	newDialer     = defaultDialer
 	socketDialer  = defaultDialContext
 	newHTTPClient = defaultNewHTTPClient
@@ -127,7 +117,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), healthcheckTimeout)
 		defer cancel()
 
-		if err := healthcheck(ctx, resolveHealthcheckSocket()); err != nil {
+		if err := healthcheck(ctx, config.DefaultSocketPath); err != nil {
 			slog.Error("healthcheck failed", "error", err)
 			osExit(1)
 			return
@@ -136,59 +126,51 @@ func main() {
 		return
 	}
 
-	if err := run(); err != nil {
+	if err := runDaemon(config.DefaultConfigPath, config.DefaultSocketPath); err != nil {
 		slog.Error("daemon terminated with error", "error", err)
 		osExit(1)
 	}
 }
 
-func run() error {
+func buildChannelSenders(cfg *config.Config) map[string]sender.Sender {
+	channels := make(map[string]sender.Sender, len(cfg.Channels))
+	for _, name := range slices.Sorted(maps.Keys(cfg.Channels)) {
+		ch := cfg.Channels[name]
+		switch ch.Type {
+		case config.ChannelTypeTelegram:
+			channels[name] = sender.NewTelegramSender(ch.Telegram.BotToken, ch.Telegram.ChatID, cfg.SiteName)
+		case config.ChannelTypeMatrix:
+			channels[name] = sender.NewMatrixSender(ch.Matrix.URL, ch.Matrix.RoomID, ch.Matrix.AccessToken, cfg.SiteName)
+		case config.ChannelTypeNtfy:
+			channels[name] = sender.NewNtfySender(ch.Ntfy.URL, ch.Ntfy.Topic, ch.Ntfy.Token, cfg.SiteName)
+		default:
+			continue
+		}
+		slog.Info("messenger channel enabled", "channel", name, "type", ch.Type)
+	}
+	return channels
+}
+
+func defaultRun(configPath, socketPath string) error {
 	slog.Info("starting wp-notify daemon", "version", Version)
-	mandatoryDir := os.Getenv("MANDATORY_SECRETS_DIR")
-	if mandatoryDir == "" {
-		mandatoryDir = defaultMandatoryStoreDir
-	}
-
-	optionalDir := os.Getenv("OPTIONAL_SECRETS_DIR")
-	if optionalDir == "" {
-		optionalDir = defaultOptionalStoreDir
-	}
-
-	cfg, err := config.LoadConfig(mandatoryDir, optionalDir)
+	cfg, err := config.LoadConfig(configPath)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
-	slog.Info("configuration loaded", "log_level", cfg.LogLevel)
+	slog.Info("configuration loaded", "config", cfg)
 
-	senders := make(map[string]sender.Sender)
-	if cfg.SMTPEnabled {
-		senders["smtp"] = sender.NewSMTPSender(&cfg.SMTP, cfg.SiteName)
-		slog.Info("smtp sender enabled")
-	}
+	smtpSender := sender.NewSMTPSender(&cfg.SMTP.Primary, cfg.SiteName)
+	slog.Info("smtp sender enabled")
 
-	if cfg.Telegram.Enabled {
-		senders["telegram"] = sender.NewTelegramSender(cfg.Telegram.Token, cfg.Telegram.ChatID, cfg.SiteName)
-		slog.Info("telegram sender enabled")
-	}
-
-	if cfg.Matrix.Enabled {
-		senders["matrix"] = sender.NewMatrixSender(cfg.Matrix.URL, cfg.Matrix.RoomID, cfg.Matrix.AccessToken, cfg.SiteName)
-		slog.Info("matrix sender enabled")
-	}
-
-	if cfg.Ntfy.Enabled {
-		senders["ntfy"] = sender.NewNtfySender(cfg.Ntfy.URL, cfg.Ntfy.Topic, cfg.Ntfy.Token, cfg.SiteName)
-		slog.Info("ntfy sender enabled")
-	}
-
+	channels := buildChannelSenders(cfg)
 	limiter := ratelimit.NewLimiter(cfg.RateLimitPerMinute, cfg.BurstLimit)
-	r := router.NewRouter(cfg, senders)
-	srv := newServer(cfg, r, limiter)
+	r := router.NewRouter(cfg, smtpSender, channels)
+	srv := newServer(socketPath, cfg, r, limiter)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return runServer(ctx, srv, cfg.SocketPath, cfg.SiteName)
+	return runServer(ctx, srv, socketPath, cfg.SiteName)
 }
 
 func runServer(ctx context.Context, srv serverRunner, socketPath, siteName string) error {

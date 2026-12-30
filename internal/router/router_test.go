@@ -4,700 +4,296 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"regexp"
 	"slices"
-	"sync"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/webstudiobond/go-notifier/internal/config"
 	"github.com/webstudiobond/go-notifier/internal/sender"
 )
 
-type mockSender struct {
-	sendFunc func(ctx context.Context, msg *sender.Message, sendAttachments bool) error
-	name     string
-}
+func TestRouter_ResolveMessengerTargets(t *testing.T) {
+	cfg := &config.Config{Routing: []config.RouteGroup{
+		routeGroup(
+			deliveryTarget(false, "ntfy-orders"),
+			[]config.SubjectRule{
+				subjectRule(`(?i)order`, false, "ntfy-orders", "tg-sales"),
+				subjectRule(`(?i)order|contact`, true, "tg-sales"),
+			},
+			"sales@example.com", "orders@example.com",
+		),
+		routeGroup(nil, []config.SubjectRule{subjectRule(`(?i)lead|contact`, true, "matrix-mkt", "tg-sales", "unregistered")}, "marketing@example.com"),
+		routeGroup(deliveryTarget(true, "ntfy-admin"), nil, "admin@example.com"),
+	}}
+	channels := newMockChannels("ntfy-orders", "tg-sales", "matrix-mkt", "ntfy-admin")
+	r := NewRouter(cfg, newMockSender("smtp", nil), channels.senders())
 
-func (m *mockSender) Name() string {
-	return m.name
-}
-
-func (m *mockSender) Send(ctx context.Context, msg *sender.Message, sendAttachments bool) error {
-	if m.sendFunc != nil {
-		return m.sendFunc(ctx, msg, sendAttachments)
-	}
-	return nil
-}
-
-func TestRouter_IsAdminNotification(t *testing.T) {
 	tests := []struct {
-		name        string
-		adminEmails []string
-		recipients  []string
-		expected    bool
+		name string
+		msg  *sender.Message
+		want string
 	}{
+		{name: "nil message returns nil", msg: nil, want: ""},
+		{name: "unmatched customer email returns nil", msg: plainMessage("customer@example.org", "Password reset"), want: ""},
 		{
-			name:        "empty admin list",
-			adminEmails: nil,
-			recipients:  []string{"root@alpha.example"},
-			expected:    false,
+			name: "display name is normalized and first matching rule wins",
+			msg:  plainMessage("Sales Desk <sales@example.com>", "New order #42"),
+			want: "ntfy-orders tg-sales",
 		},
+		{name: "default target used when no rule matches", msg: plainMessage("orders@example.com", "General question"), want: "ntfy-orders"},
+		{name: "group without default emits nothing on no rule match", msg: plainMessage("marketing@example.com", "Weekly digest"), want: ""},
+		{name: "unregistered channel is skipped", msg: plainMessage("marketing@example.com", "Lead"), want: "matrix-mkt* tg-sales*"},
 		{
-			name:        "matching admin recipient with whitespace and casing",
-			adminEmails: []string{"admin@beta.example"},
-			recipients:  []string{"  ADMIN@BETA.EXAMPLE "},
-			expected:    true,
+			name: "recipients across to cc bcc merge and OR attachments",
+			msg: &sender.Message{
+				To:      []string{"sales@example.com", "orders@example.com"},
+				CC:      []string{"marketing@example.com"},
+				BCC:     []string{"admin@example.com"},
+				Subject: "Order contact request",
+			},
+			want: "matrix-mkt* ntfy-admin* ntfy-orders tg-sales*",
 		},
-		{
-			name:        "non admin customer recipient",
-			adminEmails: []string{"security@gamma.example"},
-			recipients:  []string{"buyer@customer.example"},
-			expected:    false,
-		},
-		{
-			name:        "mixed recipients with admin present",
-			adminEmails: []string{"alerts@delta.example"},
-			recipients:  []string{"   ", "user@client.example", "alerts@delta.example"},
-			expected:    true,
-		},
+		{name: "default target forwards attachments", msg: plainMessage("admin@example.com", "Weekly report"), want: "ntfy-admin*"},
+		{name: "blank recipients ignored", msg: &sender.Message{To: []string{"   ", ""}, Subject: "Order"}, want: ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &config.Config{
-				AdminEmails: tt.adminEmails,
-			}
-			r := NewRouter(cfg, nil)
-			msg := &sender.Message{To: tt.recipients}
-			got := r.IsAdminNotification(msg)
-			if got != tt.expected {
-				t.Errorf("IsAdminNotification() = %v, want %v", got, tt.expected)
+			assertEqual(t, "targets", renderTargets(r.ResolveMessengerTargets(tt.msg)), tt.want)
+		})
+	}
+}
+
+func TestRouter_ResolvesNothingWithoutRoutingOrChannels(t *testing.T) {
+	msg := plainMessage("sales@example.com", "HTML order")
+	smtp := newMockSender("smtp", nil)
+
+	routers := map[string]*Router{
+		"nil config":      NewRouter(nil, smtp, nil),
+		"nil channels":    NewRouter(&config.Config{Routing: salesRouting}, smtp, nil),
+		"empty channels":  NewRouter(&config.Config{Routing: salesRouting}, smtp, map[string]sender.Sender{}),
+		"routing omitted": NewRouter(&config.Config{}, smtp, newMockChannels("tg").senders()),
+	}
+	for name, r := range routers {
+		t.Run(name, func(t *testing.T) {
+			assertEqual(t, "targets", renderTargets(r.ResolveMessengerTargets(msg)), "")
+		})
+	}
+}
+
+func TestRouter_Dispatch_RejectsInvalidMessages(t *testing.T) {
+	valid := NewRouter(&config.Config{}, newMockSender("smtp", nil), nil)
+
+	tests := []struct {
+		name    string
+		router  *Router
+		msg     *sender.Message
+		wantErr error
+		want    string
+	}{
+		{name: "nil message", router: valid, msg: nil, wantErr: ErrMissingSMTPRecipients},
+		{name: "no recipients", router: valid, msg: &sender.Message{Subject: "Hello"}, wantErr: ErrMissingSMTPRecipients},
+		{name: "blank recipients only", router: valid, msg: &sender.Message{To: []string{" ", ""}, Subject: "Hello"}, wantErr: ErrMissingSMTPRecipients},
+		{name: "nil smtp sender", router: NewRouter(&config.Config{}, nil, nil), msg: plainMessage("user@example.com", "Hello"), want: "smtp sender is not configured"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.router.Dispatch(context.Background(), tt.msg)
+			switch {
+			case tt.wantErr != nil:
+				assertEqual(t, "error", errors.Is(err, tt.wantErr), true)
+			case tt.want != "":
+				assertEqual(t, "error", err != nil && strings.Contains(err.Error(), tt.want), true)
+			default:
+				assertEqual(t, "error", err, error(nil))
 			}
 		})
 	}
 }
 
-func TestRouter_ResolveTargets(t *testing.T) {
-	securityRegex := regexp.MustCompile(`(?i)(security|attack)`)
-	backupRegex := regexp.MustCompile(`(?i)backup`)
-
-	defaultChannels := []string{"ch-primary", "ch-secondary"}
-	cfg := &config.Config{
-		AdminEmails: []string{
-			"admin@one.example",
-			"admin@two.example",
-			"admin@three.example",
-		},
-		DefaultChannels:     defaultChannels,
-		SMTPEnabled:         true,
-		AdminFilterRequired: true,
-		Routes: []config.RouteRule{
-			{
-				MatchRegex:      securityRegex,
-				Targets:         []string{"ch-urgent", "ch-chat"},
-				SendAttachments: true,
-			},
-			{
-				MatchRegex:      backupRegex,
-				Targets:         nil,
-				SendAttachments: true,
-			},
-		},
-	}
+func TestRouter_Dispatch_MessengerPayload(t *testing.T) {
+	htmlBody := "<p>Hello <b>World</b></p>"
 
 	tests := []struct {
-		name                string
-		to                  []string
-		subject             string
-		expectedTargets     []string
-		expectedAttachments bool
-	}{
-		{
-			name:                "customer recipient routes strictly to smtp with attachments",
-			to:                  []string{"customer@store.example"},
-			subject:             "Security alert",
-			expectedTargets:     []string{"smtp"},
-			expectedAttachments: true,
-		},
-		{
-			name:                "admin recipient matching custom route with targets",
-			to:                  []string{"admin@one.example"},
-			subject:             "Attack blocked on login",
-			expectedTargets:     []string{"ch-urgent", "ch-chat"},
-			expectedAttachments: true,
-		},
-		{
-			name:                "admin recipient matching route with fallback to default channels",
-			to:                  []string{"admin@two.example"},
-			subject:             "Daily Backup Completed",
-			expectedTargets:     defaultChannels,
-			expectedAttachments: true,
-		},
-		{
-			name:                "admin recipient with unmatched subject uses default channels without attachments",
-			to:                  []string{"admin@three.example"},
-			subject:             "New user registered",
-			expectedTargets:     defaultChannels,
-			expectedAttachments: false,
-		},
-	}
-
-	r := NewRouter(cfg, nil)
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			msg := &sender.Message{
-				To:      tt.to,
-				Subject: tt.subject,
-			}
-			targets, sendAttachments := r.ResolveTargets(msg)
-			if len(targets) != len(tt.expectedTargets) {
-				t.Fatalf("expected targets %v, got %v", tt.expectedTargets, targets)
-			}
-			for i := range targets {
-				if targets[i] != tt.expectedTargets[i] {
-					t.Errorf("target[%d] = %s, want %s", i, targets[i], tt.expectedTargets[i])
-				}
-			}
-			if sendAttachments != tt.expectedAttachments {
-				t.Errorf("sendAttachments = %v, want %v", sendAttachments, tt.expectedAttachments)
-			}
-		})
-	}
-}
-
-func TestRouter_Dispatch(t *testing.T) {
-	tests := []struct {
+		message         func() *sender.Message
 		name            string
-		adminEmail      string
-		subject         string
-		channels        []string
-		failingChannels []string
-		omitChannels    []string
-		expectError     bool
+		channel         string
+		wantAttachments int
+		wantFlag        bool
+		wantSynthesized bool
 	}{
 		{
-			name:        "successful concurrent dispatch to default channels",
-			adminEmail:  "admin@success.example",
-			subject:     "Standard Admin Alert",
-			channels:    []string{"alpha", "beta"},
-			expectError: false,
+			name:            "html body becomes plain text with a synthesized page",
+			message:         func() *sender.Message { return htmlMessage("sales@example.com", "HTML order", htmlBody) },
+			channel:         "tg",
+			wantFlag:        true,
+			wantAttachments: 1,
+			wantSynthesized: true,
 		},
 		{
-			name:            "dispatch collects sender errors",
-			adminEmail:      "admin@err.example",
-			subject:         "Trigger Failure",
-			channels:        []string{"omega"},
-			failingChannels: []string{"omega"},
-			expectError:     true,
+			name: "existing html attachment suppresses synthesis",
+			message: func() *sender.Message {
+				msg := htmlMessage("sales@example.com", "HTML existing", htmlBody)
+				msg.Attachments = []sender.Attachment{{Filename: "existing.HTML", MIMEType: "application/octet-stream", ContentBase64: "QQ=="}}
+				return msg
+			},
+			channel:         "tg",
+			wantFlag:        true,
+			wantAttachments: 1,
 		},
 		{
-			name:        "dispatch fails when no targets resolved",
-			adminEmail:  "admin@empty.example",
-			subject:     "No Target Delivery",
-			channels:    nil,
-			expectError: true,
-		},
-		{
-			name:         "dispatch skips channel missing from senders map",
-			adminEmail:   "admin@unregistered.example",
-			subject:      "Missing Sender Channel",
-			channels:     []string{"present", "missing"},
-			omitChannels: []string{"missing"},
-			expectError:  false,
+			name: "default target receives attachments without the forwarding flag",
+			message: func() *sender.Message {
+				msg := plainMessage("sales@example.com", "General question")
+				msg.Attachments = []sender.Attachment{{Filename: "notes.txt", ContentBase64: "QQ=="}}
+				return msg
+			},
+			channel:         "ntfy",
+			wantFlag:        false,
+			wantAttachments: 1,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			senders := make(map[string]sender.Sender, len(tt.channels))
-			for _, ch := range tt.channels {
-				if slices.Contains(tt.omitChannels, ch) {
-					continue
-				}
-				var sendErr error
-				if slices.Contains(tt.failingChannels, ch) {
-					sendErr = errors.New("dispatch network failure")
-				}
-				senders[ch] = &mockSender{
-					name: ch,
-					sendFunc: func(_ context.Context, _ *sender.Message, _ bool) error {
-						return sendErr
-					},
-				}
-			}
-
-			cfg := &config.Config{
-				AdminEmails:     []string{tt.adminEmail},
-				DefaultChannels: tt.channels,
-			}
-			r := NewRouter(cfg, senders)
-			msg := &sender.Message{
-				To:      []string{tt.adminEmail},
-				Subject: tt.subject,
-			}
-
-			err := r.Dispatch(context.Background(), msg)
-			if (err != nil) != tt.expectError {
-				t.Fatalf("Dispatch() error = %v, expectError = %v", err, tt.expectError)
-			}
-		})
-	}
-}
-
-func TestRouter_DispatchConcurrency(t *testing.T) {
-	var mu sync.Mutex
-	delivered := make(map[string]bool)
-
-	channelNames := []string{"stream-left", "stream-right"}
-	senders := make(map[string]sender.Sender, len(channelNames))
-	for _, name := range channelNames {
-		chName := name
-		senders[chName] = &mockSender{
-			name: chName,
-			sendFunc: func(_ context.Context, _ *sender.Message, _ bool) error {
-				mu.Lock()
-				delivered[chName] = true
-				mu.Unlock()
-				return nil
-			},
-		}
-	}
-
-	cfg := &config.Config{
-		AdminEmails:     []string{"admin@concurrent.example"},
-		DefaultChannels: channelNames,
-	}
-
-	r := NewRouter(cfg, senders)
-	msg := &sender.Message{
-		To:      []string{"admin@concurrent.example"},
-		Subject: "Concurrent Alert",
-	}
-
-	if err := r.Dispatch(context.Background(), msg); err != nil {
-		t.Fatalf("concurrent dispatch error: %v", err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	for _, name := range channelNames {
-		if !delivered[name] {
-			t.Errorf("expected channel %s to be delivered", name)
-		}
-	}
-}
-
-func TestRouter_AdminFilterDisabled(t *testing.T) {
-	alertRegex := regexp.MustCompile(`(?i)alert`)
-	cfg := &config.Config{
-		AdminEmails: []string{
-			"admin@filter.example",
-		},
-		DefaultChannels:     []string{"default-channel"},
-		SMTPEnabled:         true,
-		AdminFilterRequired: false,
-		Routes: []config.RouteRule{
-			{
-				MatchRegex: alertRegex,
-				Targets:    []string{"alert-channel"},
-			},
-		},
-	}
-
-	r := NewRouter(cfg, nil)
-	msg := &sender.Message{
-		To:      []string{"nonadmin@customer.example"},
-		Subject: "Critical alert occurred",
-	}
-
-	targets, sendAttachments := r.ResolveTargets(msg)
-	if len(targets) != 1 || targets[0] != "alert-channel" {
-		t.Fatalf("expected targets [alert-channel], got %v", targets)
-	}
-	if sendAttachments {
-		t.Errorf("expected sendAttachments to be false")
-	}
-}
-
-func TestRouter_Dispatch_PureMessengers(t *testing.T) {
-	var deliveredLeft, deliveredRight bool
-	channelNames := []string{"stream-left", "stream-right"}
-	senders := map[string]sender.Sender{
-		channelNames[0]: &mockSender{
-			name: channelNames[0],
-			sendFunc: func(_ context.Context, _ *sender.Message, _ bool) error {
-				deliveredLeft = true
-				return nil
-			},
-		},
-		channelNames[1]: &mockSender{
-			name: channelNames[1],
-			sendFunc: func(_ context.Context, _ *sender.Message, _ bool) error {
-				deliveredRight = true
-				return nil
-			},
-		},
-	}
-
-	cfg := &config.Config{
-		SMTPEnabled:         false,
-		AdminFilterRequired: false,
-		DefaultChannels:     channelNames,
-	}
-
-	r := NewRouter(cfg, senders)
-	msg := &sender.Message{
-		Subject:  "Server disk warning",
-		BodyText: "Disk space is low",
-	}
-
-	if err := r.Dispatch(context.Background(), msg); err != nil {
-		t.Fatalf("Dispatch error: %v", err)
-	}
-
-	if !deliveredLeft || !deliveredRight {
-		t.Errorf("expected both channels delivered, got left=%v right=%v", deliveredLeft, deliveredRight)
-	}
-}
-
-func createSMTPSenderMap(extraCh string, receivedMsgs map[string]*sender.Message, mu *sync.Mutex) (channels []string, senders map[string]sender.Sender) {
-	channels = []string{"smtp"}
-	if extraCh != "" {
-		channels = append(channels, extraCh)
-	}
-
-	senders = make(map[string]sender.Sender, len(channels))
-	for _, ch := range channels {
-		chName := ch
-		senders[chName] = &mockSender{
-			name: chName,
-			sendFunc: func(_ context.Context, m *sender.Message, _ bool) error {
-				mu.Lock()
-				receivedMsgs[chName] = m
-				mu.Unlock()
-				return nil
-			},
-		}
-	}
-	return channels, senders
-}
-
-func TestRouter_Dispatch_SMTPScenarios(t *testing.T) {
-	tests := []struct {
-		expectedErr error
-		name        string
-		extraCh     string
-		skipFirst   bool
-	}{
-		{
-			name:        "smtp_only_requires_to_recipient",
-			expectedErr: ErrMissingSMTPRecipients,
-		},
-		{
-			name:      "multi_channel_skips_smtp_when_to_empty",
-			extraCh:   "stream-alert",
-			skipFirst: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var mu sync.Mutex
-			delivered := make(map[string]*sender.Message)
-
-			channels, senders := createSMTPSenderMap(tt.extraCh, delivered, &mu)
-
-			cfg := &config.Config{
-				DefaultChannels:     channels,
-				SMTPEnabled:         true,
-				AdminFilterRequired: false,
-			}
-
-			r := NewRouter(cfg, senders)
-			msg := &sender.Message{
-				Subject:  "Broadcast without recipients",
-				BodyText: "Broadcasting to messengers",
-			}
-
-			err := r.Dispatch(context.Background(), msg)
-			if tt.expectedErr != nil {
-				if !errors.Is(err, tt.expectedErr) {
-					t.Fatalf("expected error %v, got %v", tt.expectedErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected Dispatch error: %v", err)
-			}
-
-			mu.Lock()
-			defer mu.Unlock()
-			for _, ch := range channels {
-				if tt.skipFirst && ch == channels[0] {
-					if delivered[ch] != nil {
-						t.Errorf("expected channel %s to be skipped", ch)
-					}
-				} else if delivered[ch] == nil {
-					t.Errorf("expected channel %s to be delivered", ch)
-				}
-			}
-		})
-	}
-}
-
-func TestRouter_Dispatch_HTMLHandling(t *testing.T) {
-	tests := []struct {
-		name                 string
-		messengerCh          string
-		initialText          string
-		initialHTML          string
-		wantBodyText         string
-		recipient            string
-		initialAttachments   []sender.Attachment
-		routeAttachments     bool
-		wantMessengerHTMLAtt bool
-		wantSMTPHTMLAtt      bool
-	}{
-		{
-			name:                 "html_only_generates_plain_text_and_attaches_to_messenger_when_enabled",
-			messengerCh:          "stream-telegram",
-			recipient:            "admin@alpha.example",
-			routeAttachments:     true,
-			initialHTML:          "<h2>Security Notice</h2><p>Login from IP</p>",
-			wantBodyText:         "Security Notice\n\nLogin from IP",
-			wantMessengerHTMLAtt: true,
-			wantSMTPHTMLAtt:      false,
-		},
-		{
-			name:                 "explicit_text_is_preserved_and_not_overwritten",
-			messengerCh:          "stream-matrix",
-			recipient:            "admin@beta.example",
-			routeAttachments:     true,
-			initialText:          "Explicit verbatim text",
-			initialHTML:          "<p>HTML content</p>",
-			wantBodyText:         "Explicit verbatim text",
-			wantMessengerHTMLAtt: true,
-			wantSMTPHTMLAtt:      false,
-		},
-		{
-			name:                 "attachments_disabled_does_not_attach_html_to_messenger",
-			messengerCh:          "stream-ntfy",
-			recipient:            "admin@gamma.example",
-			routeAttachments:     false,
-			initialHTML:          "<p>Message body</p>",
-			wantBodyText:         "Message body",
-			wantMessengerHTMLAtt: false,
-			wantSMTPHTMLAtt:      false,
-		},
-		{
-			name:             "existing_html_filename_attachment_prevents_duplicate",
-			messengerCh:      "stream-chat",
-			recipient:        "admin@delta.example",
-			routeAttachments: true,
-			initialText:      "Initial unformatted body",
-			initialHTML:      "<p>Body</p>",
-			initialAttachments: []sender.Attachment{
-				{
-					Filename:      "message.html",
-					MIMEType:      "text/html",
-					ContentBase64: base64.StdEncoding.EncodeToString([]byte("<p>Body</p>")),
-				},
-			},
-			wantBodyText:         "Initial unformatted body",
-			wantMessengerHTMLAtt: true,
-			wantSMTPHTMLAtt:      true,
-		},
-		{
-			name:             "existing_html_mimetype_attachment_prevents_duplicate",
-			messengerCh:      "stream-push",
-			recipient:        "admin@epsilon.example",
-			routeAttachments: true,
-			initialText:      "Another pre-existing text",
-			initialHTML:      "<p>Body</p>",
-			initialAttachments: []sender.Attachment{
-				{
-					Filename:      "report.doc",
-					MIMEType:      "text/html",
-					ContentBase64: base64.StdEncoding.EncodeToString([]byte("<p>Body</p>")),
-				},
-			},
-			wantBodyText:         "Another pre-existing text",
-			wantMessengerHTMLAtt: false,
-			wantSMTPHTMLAtt:      false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var mu sync.Mutex
-			receivedMsgs := make(map[string]*sender.Message)
-
-			channels, senders := createSMTPSenderMap(tt.messengerCh, receivedMsgs, &mu)
-
-			cfg := &config.Config{
-				DefaultChannels:     channels,
-				SMTPEnabled:         true,
-				AdminFilterRequired: false,
-				Routes: []config.RouteRule{
-					{
-						MatchRegex:      regexp.MustCompile(`.*`),
-						Targets:         channels,
-						SendAttachments: tt.routeAttachments,
-					},
-				},
-			}
-
-			r := NewRouter(cfg, senders)
-			msg := &sender.Message{
-				To:          []string{tt.recipient},
-				Subject:     "Broadcast alert",
-				BodyText:    tt.initialText,
-				BodyHTML:    tt.initialHTML,
-				Attachments: tt.initialAttachments,
-			}
+			smtp := newMockSender("smtp", nil)
+			channels := newMockChannels("tg", "ntfy")
+			r := NewRouter(&config.Config{Routing: salesRouting}, smtp, channels.senders())
+			msg := tt.message()
+			originalAttachments := len(msg.Attachments)
 
 			if err := r.Dispatch(context.Background(), msg); err != nil {
-				t.Fatalf("unexpected Dispatch error: %v", err)
+				t.Fatalf("Dispatch unexpected error: %v", err)
 			}
 
-			hasHTMLAtt := func(atts []sender.Attachment) bool {
-				for _, a := range atts {
-					if a.Filename == "message.html" {
-						return true
-					}
-				}
-				return false
+			assertEqual(t, "smtp calls", smtp.calls(), 1)
+			delivered, attachments := smtp.call(0)
+			assertEqual(t, "smtp attachments flag", attachments, true)
+			assertEqual(t, "smtp receives the original message", delivered == msg, true)
+
+			channel := channels[tt.channel]
+			assertEqual(t, "channel calls", channel.calls(), 1)
+			received, attachments := channel.call(0)
+			assertEqual(t, "channel attachments flag", attachments, tt.wantFlag)
+			assertEqual(t, "channel attachments", len(received.Attachments), tt.wantAttachments)
+			assertEqual(t, "channel html body", received.BodyHTML, "")
+			assertEqual(t, "original message untouched", len(msg.Attachments), originalAttachments)
+			if tt.channel == "tg" {
+				assertEqual(t, "plain text conversion", strings.Contains(received.BodyText, "Hello"), true)
 			}
 
-			mu.Lock()
-			smtpPayload := receivedMsgs[channels[0]]
-			messengerPayload := receivedMsgs[tt.messengerCh]
-			mu.Unlock()
-
-			if smtpPayload == nil || messengerPayload == nil {
-				t.Fatalf("expected both channels to receive payload")
+			synthesized := slices.ContainsFunc(received.Attachments, func(att sender.Attachment) bool {
+				return att.Filename == "message.html"
+			})
+			assertEqual(t, "synthesized page present", synthesized, tt.wantSynthesized)
+			if !tt.wantSynthesized {
+				return
 			}
-
-			if messengerPayload.BodyText != tt.wantBodyText {
-				t.Errorf("messengerPayload.BodyText = %q, want %q", messengerPayload.BodyText, tt.wantBodyText)
-			}
-			if smtpPayload.BodyText != tt.initialText {
-				t.Errorf("smtpPayload.BodyText = %q, want %q", smtpPayload.BodyText, tt.initialText)
-			}
-
-			if gotSMTPAtt := hasHTMLAtt(smtpPayload.Attachments); gotSMTPAtt != tt.wantSMTPHTMLAtt {
-				t.Errorf("SMTP hasHTMLAtt = %v, want %v", gotSMTPAtt, tt.wantSMTPHTMLAtt)
-			}
-			if gotMessengerAtt := hasHTMLAtt(messengerPayload.Attachments); gotMessengerAtt != tt.wantMessengerHTMLAtt {
-				t.Errorf("Messenger hasHTMLAtt = %v, want %v", gotMessengerAtt, tt.wantMessengerHTMLAtt)
-			}
-			if messengerPayload.BodyHTML != "" {
-				t.Errorf("messenger BodyHTML = %q, want empty", messengerPayload.BodyHTML)
-			}
-			if smtpPayload.BodyHTML != tt.initialHTML {
-				t.Errorf("smtp BodyHTML = %q, want %q", smtpPayload.BodyHTML, tt.initialHTML)
-			}
-			if len(tt.initialAttachments) > 0 && len(messengerPayload.Attachments) != 1 {
-				t.Errorf("Messenger attachments count = %d, want 1", len(messengerPayload.Attachments))
-			}
+			decoded, err := base64.StdEncoding.DecodeString(received.Attachments[0].ContentBase64)
+			assertEqual(t, "decode synthesized page", err, error(nil))
+			assertEqual(t, "synthesized page content", string(decoded), htmlBody)
 		})
 	}
 }
 
-func TestRouter_AdminCCBCC_And_SMTPRecipientFallback(t *testing.T) {
-	extraCh := "stream-cc"
-
+func TestRouter_Dispatch_RecipientLists(t *testing.T) {
 	tests := []struct {
-		msg             *sender.Message
-		name            string
-		wantAllChannels bool
-		wantIsAdmin     bool
-		wantDispatchErr bool
+		message     func() *sender.Message
+		name        string
+		wantTGCalls int
 	}{
 		{
-			name: "admin_in_cc_matches_messengers",
-			msg: &sender.Message{
-				To:      []string{"customer@alpha.example"},
-				CC:      []string{"Admin Ops <admin@cc-route.example>"},
-				Subject: "Form submission",
-			},
-			wantIsAdmin:     true,
-			wantAllChannels: true,
+			name:        "unmatched recipient reaches only smtp",
+			message:     func() *sender.Message { return htmlMessage("customer@example.org", "HTML question", "<p>Question</p>") },
+			wantTGCalls: 0,
 		},
 		{
-			name: "admin_in_bcc_matches_messengers",
-			msg: &sender.Message{
-				To:      []string{"customer@beta.example"},
-				BCC:     []string{"ADMIN@BCC-ROUTE.EXAMPLE"},
-				Subject: "Order receipt",
+			name: "cc recipient triggers routing",
+			message: func() *sender.Message {
+				msg := htmlMessage("customer@example.org", "HTML question", "<p>Question</p>")
+				msg.CC = []string{"sales@example.com"}
+				return msg
 			},
-			wantIsAdmin:     true,
-			wantAllChannels: true,
+			wantTGCalls: 1,
 		},
 		{
-			name: "non_admin_cc_and_bcc_route_smtp_only",
-			msg: &sender.Message{
-				To:      []string{"customer@gamma.example"},
-				CC:      []string{"team@gamma.example"},
-				BCC:     []string{"audit@gamma.example"},
-				Subject: "Customer invoice",
+			name: "bcc recipient triggers routing",
+			message: func() *sender.Message {
+				msg := htmlMessage("customer@example.org", "HTML question", "<p>Question</p>")
+				msg.BCC = []string{"Sales <SALES@Example.com>"}
+				return msg
 			},
-			wantIsAdmin:     false,
-			wantAllChannels: false,
-		},
-		{
-			name: "bcc_only_satisfies_smtp_recipient_requirement",
-			msg: &sender.Message{
-				BCC:      []string{"hidden@delta.example"},
-				Subject:  "Hidden copy",
-				BodyText: "Body",
-			},
-			wantIsAdmin:     false,
-			wantAllChannels: false,
+			wantTGCalls: 1,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var mu sync.Mutex
-			received := make(map[string]*sender.Message)
-			channels, senders := createSMTPSenderMap(extraCh, received, &mu)
+			smtp := newMockSender("smtp", nil)
+			channels := newMockChannels("tg", "ntfy")
+			r := NewRouter(&config.Config{Routing: salesRouting}, smtp, channels.senders())
 
-			cfg := &config.Config{
-				AdminEmails:         []string{"admin@cc-route.example", "admin@bcc-route.example"},
-				DefaultChannels:     channels,
-				SMTPEnabled:         true,
-				AdminFilterRequired: true,
+			if err := r.Dispatch(context.Background(), tt.message()); err != nil {
+				t.Fatalf("Dispatch unexpected error: %v", err)
 			}
-			r := NewRouter(cfg, senders)
-
-			if gotAdmin := r.IsAdminNotification(tt.msg); gotAdmin != tt.wantIsAdmin {
-				t.Errorf("IsAdminNotification() = %v, want %v", gotAdmin, tt.wantIsAdmin)
-			}
-
-			wantTargets := channels[:1]
-			if tt.wantAllChannels {
-				wantTargets = channels
-			}
-			targets, _ := r.ResolveTargets(tt.msg)
-			if !slices.Equal(targets, wantTargets) {
-				t.Errorf("ResolveTargets() = %v, want %v", targets, wantTargets)
-			}
-
-			err := r.Dispatch(context.Background(), tt.msg)
-			if (err != nil) != tt.wantDispatchErr {
-				t.Fatalf("Dispatch() error = %v, wantErr = %v", err, tt.wantDispatchErr)
-			}
-
-			if tt.wantIsAdmin {
-				mu.Lock()
-				messengerMsg := received[extraCh]
-				mu.Unlock()
-				if messengerMsg == nil || !slices.Equal(messengerMsg.CC, tt.msg.CC) || !slices.Equal(messengerMsg.BCC, tt.msg.BCC) {
-					t.Errorf("expected messenger message to preserve CC/BCC, got %+v", messengerMsg)
-				}
-			}
+			assertEqual(t, "smtp calls", smtp.calls(), 1)
+			assertEqual(t, "tg calls", channels["tg"].calls(), tt.wantTGCalls)
+			assertEqual(t, "ntfy calls", channels["ntfy"].calls(), 0)
 		})
+	}
+}
+
+func TestRouter_Dispatch_JoinsChannelErrorsInDispatchOrder(t *testing.T) {
+	smtp := newMockSender("smtp", errors.New("smtp down"))
+	smtp.delay = 5 * time.Millisecond
+	channels := newMockChannels("tg", "ntfy", "matrix")
+	channels.fail("ntfy", errors.New("ntfy down"))
+	channels.fail("matrix", errors.New("matrix down"))
+	r := NewRouter(&config.Config{Routing: opsRouting}, smtp, channels.senders())
+
+	err := r.Dispatch(context.Background(), plainMessage("ops@example.com", "Alert"))
+	want := "sender smtp error: smtp down\nsender matrix error: matrix down\nsender ntfy error: ntfy down"
+	if err == nil || err.Error() != want {
+		t.Fatalf("expected %q, got %v", want, err)
+	}
+	assertEqual(t, "smtp calls", smtp.calls(), 1)
+	assertEqual(t, "tg calls", channels["tg"].calls(), 1)
+}
+
+func TestNewRouter_IgnoresBlankEmails(t *testing.T) {
+	cfg := &config.Config{Routing: []config.RouteGroup{
+		routeGroup(deliveryTarget(false, "tg"), nil, "", "   ", "team@example.net"),
+	}}
+	r := NewRouter(cfg, newMockSender("smtp", nil), newMockChannels("tg").senders())
+
+	assertEqual(t, "indexed emails", len(r.emailToGroup), 1)
+}
+
+func TestNewRouter_OwnsChannelMap(t *testing.T) {
+	input := newMockChannels("tg").senders()
+	r := NewRouter(&config.Config{Routing: opsRouting}, newMockSender("smtp", nil), input)
+	late := newMockSender("ntfy", nil)
+	input["ntfy"] = late
+
+	if err := r.Dispatch(context.Background(), plainMessage("ops@example.com", "Alert")); err != nil {
+		t.Fatalf("Dispatch unexpected error: %v", err)
+	}
+	assertEqual(t, "late sender calls", late.calls(), 0)
+}
+
+func TestRouter_Dispatch_UsesConfiguredChannelNameAndFallbackSMTPName(t *testing.T) {
+	cfg := &config.Config{Routing: []config.RouteGroup{
+		routeGroup(deliveryTarget(false, "ntfy-orders"), nil, "orders@example.com"),
+	}}
+	smtp := newMockSender("", errors.New("smtp boom"))
+	driver := newMockSender("ntfy", errors.New("ntfy boom"))
+	r := NewRouter(cfg, smtp, map[string]sender.Sender{"ntfy-orders": driver})
+
+	err := r.Dispatch(context.Background(), plainMessage("orders@example.com", "Order"))
+	want := "sender smtp error: smtp boom\nsender ntfy-orders error: ntfy boom"
+	if err == nil || err.Error() != want {
+		t.Fatalf("expected %q, got %v", want, err)
 	}
 }

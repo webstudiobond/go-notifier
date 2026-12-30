@@ -70,11 +70,11 @@ var (
 // SMTPSender implements authenticated SMTP relay delivery over TLS.
 type SMTPSender struct {
 	siteName string
-	cfg      config.SMTPConfig
+	cfg      config.SMTPAccountConfig
 }
 
 // NewSMTPSender creates an initialized SMTPSender driver.
-func NewSMTPSender(cfg *config.SMTPConfig, siteName string) *SMTPSender {
+func NewSMTPSender(cfg *config.SMTPAccountConfig, siteName string) *SMTPSender {
 	return &SMTPSender{
 		siteName: siteName,
 		cfg:      *cfg,
@@ -88,7 +88,7 @@ func (s *SMTPSender) Name() string {
 
 // Send builds standard MIME messages with optional attachments and delivers them to the SMTP server.
 func (s *SMTPSender) Send(ctx context.Context, msg *Message, _ bool) error {
-	recipients := collectEnvelopeRecipients(msg)
+	recipients := msg.UniqueRecipients()
 	if len(recipients) == 0 {
 		return errors.New("cannot deliver mail: recipient list is empty")
 	}
@@ -114,38 +114,12 @@ func (s *SMTPSender) Send(ctx context.Context, msg *Message, _ bool) error {
 	return s.sendStartTLS(ctx, addr, rawMail, recipients)
 }
 
-func collectEnvelopeRecipients(msg *Message) []string {
-	total := len(msg.To) + len(msg.CC) + len(msg.BCC)
-	if total == 0 {
-		return nil
-	}
-
-	recipients := make([]string, 0, total)
-	seen := make(map[string]struct{}, total)
-
-	for _, list := range [][]string{msg.To, msg.CC, msg.BCC} {
-		for _, raw := range list {
-			addr := ExtractEmailAddress(raw)
-			if addr == "" {
-				continue
-			}
-			key := strings.ToLower(addr)
-			if _, exists := seen[key]; exists {
-				continue
-			}
-			seen[key] = struct{}{}
-			recipients = append(recipients, addr)
-		}
-	}
-	return recipients
-}
-
 func (s *SMTPSender) sendImplicitTLS(ctx context.Context, addr string, data []byte, recipients []string) error {
 	tlsConfig := newTLSConfig(s.cfg.Host)
 
 	rawConn, err := smtpDialContext(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("dial smtp tls %s: %w", addr, err)
+		return fmt.Errorf("dial smtp tls: %w", err)
 	}
 
 	tlsConn := tls.Client(rawConn, tlsConfig)
@@ -177,7 +151,7 @@ func (s *SMTPSender) sendImplicitTLS(ctx context.Context, addr string, data []by
 func (s *SMTPSender) sendStartTLS(ctx context.Context, addr string, data []byte, recipients []string) error {
 	conn, err := smtpDialContext(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("dial smtp %s: %w", addr, err)
+		return fmt.Errorf("dial smtp: %w", err)
 	}
 
 	client, err := smtpNewClient(conn, s.cfg.Host)
@@ -223,7 +197,7 @@ func (s *SMTPSender) executeSMTPTransaction(ctx context.Context, client *smtp.Cl
 
 	for _, rcpt := range recipients {
 		if err := client.Rcpt(rcpt); err != nil {
-			return fmt.Errorf("smtp rcpt to %s failed: %w", rcpt, err)
+			return fmt.Errorf("smtp rcpt to failed: %w", err)
 		}
 	}
 
@@ -317,7 +291,7 @@ func encodeQuotedPrintable(s string) string {
 }
 
 func sanitizeHeaderValue(val string) string {
-	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(val))
+	return strings.TrimSpace(addressSanitizer.Replace(val))
 }
 
 func formatHeaderAddressList(addrs []string) string {

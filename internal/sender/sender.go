@@ -21,6 +21,8 @@ var (
 	retryDelay                = defaultRetryDelay
 )
 
+var addressSanitizer = strings.NewReplacer("\r", "", "\n", "", "\x00", "")
+
 // Attachment represents a file payload encoded in Base64.
 type Attachment struct {
 	Filename      string `json:"filename"`
@@ -45,13 +47,50 @@ func (m *Message) HasRecipients() bool {
 	if m == nil {
 		return false
 	}
-	return len(m.To) > 0 || len(m.CC) > 0 || len(m.BCC) > 0
+	return hasAddress(m.To) || hasAddress(m.CC) || hasAddress(m.BCC)
+}
+
+// UniqueRecipients returns distinct extracted addresses across To, CC, and BCC, preserving first casing and order.
+func (m *Message) UniqueRecipients() []string {
+	if m == nil {
+		return nil
+	}
+	total := len(m.To) + len(m.CC) + len(m.BCC)
+	if total == 0 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, total)
+	recipients := make([]string, 0, total)
+	for _, list := range [][]string{m.To, m.CC, m.BCC} {
+		for _, raw := range list {
+			addr := ExtractEmailAddress(raw)
+			if addr == "" {
+				continue
+			}
+			key := strings.ToLower(addr)
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			recipients = append(recipients, addr)
+		}
+	}
+	return recipients
+}
+
+func hasAddress(list []string) bool {
+	for _, raw := range list {
+		if ExtractEmailAddress(raw) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ExtractEmailAddress isolates the bare email address from an RFC 5322 address string.
 func ExtractEmailAddress(raw string) string {
-	sanitized := strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(raw)
-	trimmed := strings.TrimSpace(sanitized)
+	trimmed := strings.TrimSpace(addressSanitizer.Replace(raw))
 	if trimmed == "" {
 		return ""
 	}

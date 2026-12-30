@@ -408,7 +408,7 @@ func handleMockSMTPConn(ctx context.Context, conn net.Conn, opts mockSMTPOptions
 }
 
 func TestSMTPSender_Name(t *testing.T) {
-	cfg := config.SMTPConfig{}
+	cfg := config.SMTPAccountConfig{}
 	sender := NewSMTPSender(&cfg, "Site")
 	if sender.Name() != "smtp" {
 		t.Fatalf("expected Name 'smtp', got %q", sender.Name())
@@ -416,7 +416,7 @@ func TestSMTPSender_Name(t *testing.T) {
 }
 
 func TestSMTPSender_Send_EmptyRecipients(t *testing.T) {
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Host: "mail-empty.example.com",
 		Port: 465,
 	}
@@ -493,7 +493,7 @@ func TestSMTPSender_BuildMIMEMessage_Branches(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := config.SMTPConfig{
+			cfg := config.SMTPAccountConfig{
 				Host:     "mail-branch.example.com",
 				Port:     465,
 				Mail:     "sender@example.com",
@@ -604,7 +604,7 @@ func TestSMTPSender_SendImplicitTLS_Success(t *testing.T) {
 	defer func() { smtpDialContext = origDial }()
 	smtpDialContext = mockPipeDialContext
 
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Host:     "127.0.0.1",
 		Port:     465,
 		Mail:     "sender-tls@example.com",
@@ -657,7 +657,7 @@ func TestSMTPSender_SendImplicitTLS_DialAndHandshakeErrors(t *testing.T) {
 			defer func() { smtpDialContext = origDial }()
 			smtpDialContext = tt.dialHook
 
-			cfg := config.SMTPConfig{
+			cfg := config.SMTPAccountConfig{
 				Host: "mail-implicit-err.example.org",
 				Port: 465,
 			}
@@ -720,7 +720,7 @@ func TestSMTPSender_SendImplicitTLS_ClientInitError(t *testing.T) {
 			defer func() { smtpDialContext = origDial }()
 			smtpDialContext = tt.dialHook
 
-			cfg := config.SMTPConfig{
+			cfg := config.SMTPAccountConfig{
 				Host: "mail-cert.example.com",
 				Port: 465,
 			}
@@ -790,7 +790,7 @@ func TestSMTPSender_SendStartTLS_SuccessModes(t *testing.T) {
 			defer func() { newTLSConfig = origTLSConfig }()
 			newTLSConfig = mockTestTLSConfig
 
-			cfg := config.SMTPConfig{
+			cfg := config.SMTPAccountConfig{
 				Host:     "localhost",
 				Port:     tt.port,
 				Mail:     tt.mail,
@@ -826,7 +826,7 @@ func TestSMTPSender_SendStartTLS_Errors(t *testing.T) {
 		{
 			dialHook: mockFailingDialContext,
 			name:     "dial_error",
-			wantErr:  "dial smtp ",
+			wantErr:  "dial smtp:",
 		},
 		{
 			dialHook:   mockPipeDialContext,
@@ -862,7 +862,7 @@ func TestSMTPSender_SendStartTLS_Errors(t *testing.T) {
 				smtpNewClient = tt.clientHook
 			}
 
-			cfg := config.SMTPConfig{
+			cfg := config.SMTPAccountConfig{
 				Host: "mail-starttls-err.example.org",
 				Port: 587,
 			}
@@ -884,7 +884,7 @@ func TestSMTPSender_ExecuteSMTPTransaction_CancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Host: "mail-cancel.example.com",
 	}
 	sender := NewSMTPSender(&cfg, "Cancel Site")
@@ -953,7 +953,7 @@ func TestSMTPSender_ExecuteSMTPTransaction_Errors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			currentMockOpts = tt.opts
 
-			cfg := config.SMTPConfig{
+			cfg := config.SMTPAccountConfig{
 				Host:     "127.0.0.1",
 				Port:     25,
 				Mail:     "sender-proto@example.com",
@@ -1107,7 +1107,7 @@ func TestExtractHostDomain(t *testing.T) {
 }
 
 func TestSMTPSender_GenerateMessageID(t *testing.T) {
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Mail: "service@example.org",
 		Host: "smtp.example.org",
 	}
@@ -1130,7 +1130,7 @@ func TestSMTPSender_GenerateMessageID(t *testing.T) {
 }
 
 func TestSMTPSender_BuildMIMEMessage_MessageID(t *testing.T) {
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Mail: "dispatcher@example.net",
 		Host: "mail.example.net",
 	}
@@ -1206,7 +1206,7 @@ func TestSMTPSender_Send_MessageIDHeaderOverWire(t *testing.T) {
 	defer func() { smtpDialContext = origDial }()
 	smtpDialContext = mockPipeDialContext
 
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Host:     "127.0.0.3",
 		Port:     465,
 		Mail:     "wire-sender@example.com",
@@ -1264,7 +1264,7 @@ func TestSMTPSender_Send_MessageIDHeaderOverWire(t *testing.T) {
 }
 
 func TestSMTPSender_BuildMIMEMessage_HTMLStructure(t *testing.T) {
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Host: "smtp-struct.example.com",
 		Mail: "sender-struct@example.com",
 	}
@@ -1531,7 +1531,7 @@ func TestSMTPSender_CC_BCC_And_ReplyTo(t *testing.T) {
 				},
 			}
 
-			cfg := config.SMTPConfig{
+			cfg := config.SMTPAccountConfig{
 				Host:     "127.0.0.2",
 				Port:     587,
 				Mail:     "noreply@smtp-cc.example.org",

@@ -19,6 +19,24 @@ import (
 	"github.com/webstudiobond/go-notifier/internal/router"
 )
 
+const (
+	smtpOnlyConfigJSON = `{"smtp":{"primary":{"host":"mail.example.com","port":587,"mail":"noreply@example.com","password":"primary-password"}}}`
+	fullConfigJSON     = `{
+  "smtp": {
+    "primary": {"host": "mail.example.com", "port": 587, "mail": "noreply@example.com", "password": "primary-password"},
+    "backup": {"host": "backup.example.org", "port": 465, "mail": "noreply@example.org", "password": "backup-password"}
+  },
+  "channels": {
+    "tg-sales": {"type": "telegram", "bot_token": "700000001:FakeBotTokenForTestsOnly0000000001", "chat_id": "-1002003004005"},
+    "matrix-ops": {"type": "matrix", "url": "https://matrix.example.com", "room_id": "!opsRoom:matrix.example.com", "access_token": "syt_fake_matrix_token"},
+    "ntfy-orders": {"type": "ntfy", "url": "https://ntfy.example.org", "topic": "orders", "token": "tk_fake_orders"}
+  },
+  "routing": [
+    {"emails": ["sales@example.com"], "default": {"channels": ["tg-sales", "matrix-ops", "ntfy-orders"]}}
+  ]
+}`
+)
+
 var (
 	testExited   bool
 	testExitCode int
@@ -29,8 +47,41 @@ func mockExit(code int) {
 	testExitCode = code
 }
 
-func mockServerClosedFactory(_ *config.Config, _ *router.Router, _ *ratelimit.Limiter) serverRunner {
+func mockServerClosedFactory(_ string, _ *config.Config, _ *router.Router, _ *ratelimit.Limiter) serverRunner {
 	return &mockServer{listenErr: http.ErrServerClosed}
+}
+
+func mockRunDaemonSuccess(_, _ string) error {
+	return nil
+}
+
+func mockRunDaemonError(_, _ string) error {
+	return errors.New("simulated daemon error")
+}
+
+func mockHealthyCheck(_ context.Context, _ string) error {
+	return nil
+}
+
+func mockFailingCheck(_ context.Context, _ string) error {
+	return errors.New("socket unreachable")
+}
+
+var mockDialerInstance contextDialer
+
+func mockNewDialer() contextDialer {
+	return mockDialerInstance
+}
+
+func mockCloseErrHTTPClient(_ string) *http.Client {
+	return &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       &errCloser{Reader: strings.NewReader(`{"status":"ok"}`)},
+			}, nil
+		}),
+	}
 }
 
 type mockServer struct {
@@ -61,76 +112,16 @@ func (m *mockServer) Shutdown(_ context.Context) error {
 	return m.shutdownErr
 }
 
-type testSecretFile struct {
-	name string
-	data string
-}
-
-func writeSecretFiles(t *testing.T, dir string, files []testSecretFile) {
+func writeConfigFile(t *testing.T, content string) string {
 	t.Helper()
-	for _, f := range files {
-		target := filepath.Clean(filepath.Join(dir, f.name))
-		if err := os.WriteFile(target, []byte(f.data), 0o600); err != nil {
-			t.Fatalf("failed to write secret file %s: %v", f.name, err)
-		}
+	path := filepath.Join(t.TempDir(), "notifier_config")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config file: %v", err)
 	}
-}
-
-func setupEnvDirs(t *testing.T, mandatoryDir, optionalDir string) {
-	t.Helper()
-	envPairs := []struct {
-		key string
-		val string
-	}{
-		{"MANDATORY_SECRETS_DIR", mandatoryDir},
-		{"OPTIONAL_SECRETS_DIR", optionalDir},
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("chmod config file: %v", err)
 	}
-	for _, p := range envPairs {
-		t.Setenv(p.key, p.val)
-	}
-}
-
-func setupAllSecrets(t *testing.T) (mandatoryDir, optionalDir string) {
-	t.Helper()
-	mandatoryDir = t.TempDir()
-	optionalDir = t.TempDir()
-
-	mandatoryFiles := []testSecretFile{
-		{"smtp_host", "mail.example.com"},
-		{"smtp_port", "465"},
-		{"smtp_mail", "noreply@example.com"},
-		{"smtp_password", "initialpass1"},
-	}
-	writeSecretFiles(t, mandatoryDir, mandatoryFiles)
-
-	optionalFiles := []testSecretFile{
-		{"telegram_bot_token.txt", "123456789:ABCdefGhIjkLmNoPqRsTuVwXyZ"},
-		{"telegram_chat_id.txt", "-1001234567890"},
-		{"matrix_url.txt", "https://matrix.example.com"},
-		{"matrix_room_id.txt", "!roomid:example.com"},
-		{"matrix_access_token.txt", "matrixtoken"},
-		{"ntfy_url.txt", "https://ntfy.example.org"},
-		{"ntfy_topic.txt", "alerts"},
-		{"ntfy_token.txt", "ntfysecret"},
-		{"admin_emails.txt", "admin@example.com"},
-	}
-	writeSecretFiles(t, optionalDir, optionalFiles)
-
-	return mandatoryDir, optionalDir
-}
-
-func setupTelegramOnlySecrets(t *testing.T) (mandatoryDir, optionalDir string) {
-	t.Helper()
-	mandatoryDir = t.TempDir()
-	optionalDir = t.TempDir()
-
-	optionalFiles := []testSecretFile{
-		{"telegram_bot_token.txt", "987654321:XYZdefGhIjkLmNoPqRsTuVwXyZ"},
-		{"telegram_chat_id.txt", "-1009876543210"},
-	}
-	writeSecretFiles(t, optionalDir, optionalFiles)
-
-	return mandatoryDir, optionalDir
+	return path
 }
 
 func captureStdout(t *testing.T, fn func()) string {
@@ -142,7 +133,7 @@ func captureStdout(t *testing.T, fn func()) string {
 	}
 	os.Stdout = w
 
-	outC := make(chan string)
+	outC := make(chan string, 1)
 	go func() {
 		var buf bytes.Buffer
 		if _, copyErr := io.Copy(&buf, r); copyErr != nil {
@@ -161,124 +152,109 @@ func captureStdout(t *testing.T, fn func()) string {
 }
 
 func TestMain(t *testing.T) {
+	origArgs := os.Args
 	origExit := osExit
-	origNewServer := newServer
-	defer func() {
+	origRun := runDaemon
+	origHealth := healthcheck
+	t.Cleanup(func() {
+		os.Args = origArgs
 		osExit = origExit
-		newServer = origNewServer
-	}()
+		runDaemon = origRun
+		healthcheck = origHealth
+	})
 
 	tests := []struct {
-		setup      func(t *testing.T)
+		runFunc    func(string, string) error
+		checkFunc  func(context.Context, string) error
 		name       string
+		wantLog    string
+		args       []string
 		wantCode   int
-		wantErrLog bool
-		wantExit   bool
+		wantExited bool
 	}{
 		{
-			name:       "daemon configuration error triggers exit 1",
-			wantErrLog: true,
-			wantExit:   true,
-			wantCode:   1,
-			setup: func(t *testing.T) {
-				setupEnvDirs(t, t.TempDir(), t.TempDir())
-			},
+			name:       "daemon success does not call exit",
+			runFunc:    mockRunDaemonSuccess,
+			wantExited: false,
 		},
 		{
-			name:       "daemon runs and exits cleanly without error",
-			wantErrLog: false,
-			wantExit:   false,
+			name:       "daemon error exits with code 1",
+			runFunc:    mockRunDaemonError,
+			wantExited: true,
+			wantCode:   1,
+			wantLog:    "daemon terminated with error",
+		},
+		{
+			name:       "healthcheck success exits with code 0",
+			args:       []string{"healthcheck"},
+			checkFunc:  mockHealthyCheck,
+			wantExited: true,
 			wantCode:   0,
-			setup: func(t *testing.T) {
-				mDir, oDir := setupAllSecrets(t)
-				setupEnvDirs(t, mDir, oDir)
-				t.Setenv("NOTIFY_LOG_LEVEL", "debug")
-				newServer = mockServerClosedFactory
-			},
+		},
+		{
+			name:       "healthcheck failure exits with code 1",
+			args:       []string{"--healthcheck"},
+			checkFunc:  mockFailingCheck,
+			wantExited: true,
+			wantCode:   1,
+			wantLog:    "healthcheck failed",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			testExited = false
-			testExitCode = 0
+			testExitCode = -1
 			osExit = mockExit
+			os.Args = append([]string{"go-notifier"}, tt.args...)
+			runDaemon = tt.runFunc
+			healthcheck = tt.checkFunc
+			t.Setenv("NOTIFY_LOG_LEVEL", "debug")
 
-			tt.setup(t)
+			out := captureStdout(t, main)
 
-			out := captureStdout(t, func() {
-				main()
-			})
-
-			if testExited != tt.wantExit {
-				t.Fatalf("expected exited=%v, got %v", tt.wantExit, testExited)
+			if testExited != tt.wantExited {
+				t.Fatalf("exited = %v, want %v (out=%s)", testExited, tt.wantExited, out)
 			}
-			if tt.wantExit && testExitCode != tt.wantCode {
-				t.Fatalf("expected exit code %d, got %d", tt.wantCode, testExitCode)
+			if tt.wantExited && testExitCode != tt.wantCode {
+				t.Fatalf("exit code = %d, want %d", testExitCode, tt.wantCode)
 			}
-			if tt.wantErrLog && !strings.Contains(out, "daemon terminated with error") {
-				t.Fatalf("expected error log in output, got %s", out)
+			if tt.wantLog != "" && !strings.Contains(out, tt.wantLog) {
+				t.Fatalf("expected log %q, got %s", tt.wantLog, out)
 			}
 		})
 	}
 }
 
-func TestRun(t *testing.T) {
+func TestDefaultRun(t *testing.T) {
 	origNewServer := newServer
-	defer func() {
-		newServer = origNewServer
-	}()
+	t.Cleanup(func() { newServer = origNewServer })
+
+	missingPath := filepath.Join(t.TempDir(), "missing_config")
+	invalidPath := writeConfigFile(t, `{invalid json}`)
+	smtpOnlyPath := writeConfigFile(t, smtpOnlyConfigJSON)
+	fullPath := writeConfigFile(t, fullConfigJSON)
 
 	tests := []struct {
-		setup     func(t *testing.T)
-		name      string
-		errSubstr string
-		wantErr   bool
+		name       string
+		configPath string
+		errSubstr  string
+		wantErr    bool
 	}{
-		{
-			name: "default directories configuration load failure",
-			setup: func(_ *testing.T) {
-			},
-			wantErr:   true,
-			errSubstr: "load configuration",
-		},
-		{
-			name: "custom directories with empty directory",
-			setup: func(t *testing.T) {
-				setupEnvDirs(t, t.TempDir(), t.TempDir())
-			},
-			wantErr:   true,
-			errSubstr: "load configuration",
-		},
-		{
-			name: "all senders enabled execution success",
-			setup: func(t *testing.T) {
-				mDir, oDir := setupAllSecrets(t)
-				setupEnvDirs(t, mDir, oDir)
-				newServer = mockServerClosedFactory
-			},
-			wantErr: false,
-		},
-		{
-			name: "telegram only enabled execution success",
-			setup: func(t *testing.T) {
-				mDir, oDir := setupTelegramOnlySecrets(t)
-				setupEnvDirs(t, mDir, oDir)
-				t.Setenv("NOTIFY_SMTP_ENABLED", "false")
-				t.Setenv("NOTIFY_ADMIN_FILTER_REQUIRED", "false")
-				newServer = mockServerClosedFactory
-			},
-			wantErr: false,
-		},
+		{name: "missing config returns load error", configPath: missingPath, wantErr: true, errSubstr: "load configuration"},
+		{name: "invalid json returns load error", configPath: invalidPath, wantErr: true, errSubstr: "load configuration"},
+		{name: "smtp only config starts cleanly", configPath: smtpOnlyPath},
+		{name: "full config with all channel types starts cleanly", configPath: fullPath},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.setup(t)
+			newServer = mockServerClosedFactory
+			sockPath := filepath.Join(t.TempDir(), "notify.sock")
 
-			err := run()
+			err := defaultRun(tt.configPath, sockPath)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("run() error = %v, wantErr = %v", err, tt.wantErr)
+				t.Fatalf("defaultRun() error = %v, wantErr = %v", err, tt.wantErr)
 			}
 			if tt.errSubstr != "" && (err == nil || !strings.Contains(err.Error(), tt.errSubstr)) {
 				t.Fatalf("expected error containing %q, got %v", tt.errSubstr, err)
@@ -287,9 +263,63 @@ func TestRun(t *testing.T) {
 	}
 }
 
+func TestBuildChannelSenders(t *testing.T) {
+	entries := []struct {
+		name string
+		cfg  config.ChannelConfig
+	}{
+		{
+			name: "tg-main",
+			cfg: config.ChannelConfig{
+				Type:     config.ChannelTypeTelegram,
+				Telegram: config.TelegramConfig{BotToken: "100000001:FakeTokenForTest000000000000000001", ChatID: "-1001"},
+			},
+		},
+		{
+			name: "matrix-main",
+			cfg: config.ChannelConfig{
+				Type:   config.ChannelTypeMatrix,
+				Matrix: config.MatrixConfig{URL: "https://matrix.example.com", RoomID: "!room:example.com", AccessToken: "tok"},
+			},
+		},
+		{
+			name: "ntfy-main",
+			cfg: config.ChannelConfig{
+				Type: config.ChannelTypeNtfy,
+				Ntfy: config.NtfyConfig{URL: "https://ntfy.example.org", Topic: "alerts", Token: "tok"},
+			},
+		},
+	}
+
+	channels := make(map[string]config.ChannelConfig, len(entries)+1)
+	for _, entry := range entries {
+		entry.cfg.Name = entry.name
+		channels[entry.name] = entry.cfg
+	}
+	channels["unknown-ch"] = config.ChannelConfig{Name: "unknown-ch", Type: "unsupported"}
+
+	cfg := &config.Config{
+		SiteName: "Example Site",
+		Channels: channels,
+	}
+
+	senders := buildChannelSenders(cfg)
+	if len(senders) != len(entries) {
+		t.Fatalf("expected %d senders, got %d", len(entries), len(senders))
+	}
+	for _, entry := range entries {
+		if senders[entry.name] == nil {
+			t.Errorf("expected sender for %q", entry.name)
+		}
+	}
+	if _, exists := senders["unknown-ch"]; exists {
+		t.Errorf("expected unsupported channel type to be skipped")
+	}
+}
+
 func TestRunServer(t *testing.T) {
 	tests := []struct {
-		ctxBuilder func(t *testing.T) (context.Context, context.CancelFunc)
+		ctxBuilder func() (context.Context, context.CancelFunc)
 		srvBuilder func(cancel context.CancelFunc) serverRunner
 		name       string
 		socketPath string
@@ -301,34 +331,22 @@ func TestRunServer(t *testing.T) {
 			name:       "clean stop with ErrServerClosed",
 			socketPath: "/tmp/notify1.sock",
 			siteName:   "Alpha Site",
-			ctxBuilder: func(_ *testing.T) (context.Context, context.CancelFunc) {
-				return context.Background(), func() {}
-			},
-			srvBuilder: func(_ context.CancelFunc) serverRunner {
-				return &mockServer{listenErr: http.ErrServerClosed}
-			},
-			wantErr: false,
+			ctxBuilder: func() (context.Context, context.CancelFunc) { return context.Background(), func() {} },
+			srvBuilder: func(context.CancelFunc) serverRunner { return &mockServer{listenErr: http.ErrServerClosed} },
 		},
 		{
 			name:       "clean stop with nil error",
 			socketPath: "/tmp/notify2.sock",
 			siteName:   "Beta Site",
-			ctxBuilder: func(_ *testing.T) (context.Context, context.CancelFunc) {
-				return context.Background(), func() {}
-			},
-			srvBuilder: func(_ context.CancelFunc) serverRunner {
-				return &mockServer{listenErr: nil}
-			},
-			wantErr: false,
+			ctxBuilder: func() (context.Context, context.CancelFunc) { return context.Background(), func() {} },
+			srvBuilder: func(context.CancelFunc) serverRunner { return &mockServer{} },
 		},
 		{
 			name:       "listen failure returns fatal error",
 			socketPath: "/tmp/notify3.sock",
 			siteName:   "Gamma Site",
-			ctxBuilder: func(_ *testing.T) (context.Context, context.CancelFunc) {
-				return context.Background(), func() {}
-			},
-			srvBuilder: func(_ context.CancelFunc) serverRunner {
+			ctxBuilder: func() (context.Context, context.CancelFunc) { return context.Background(), func() {} },
+			srvBuilder: func(context.CancelFunc) serverRunner {
 				return &mockServer{listenErr: errors.New("socket bind failed")}
 			},
 			wantErr:   true,
@@ -338,9 +356,7 @@ func TestRunServer(t *testing.T) {
 			name:       "signal cancellation triggers graceful shutdown success",
 			socketPath: "/tmp/notify4.sock",
 			siteName:   "Delta Site",
-			ctxBuilder: func(_ *testing.T) (context.Context, context.CancelFunc) {
-				return context.WithCancel(context.Background())
-			},
+			ctxBuilder: func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
 			srvBuilder: func(cancel context.CancelFunc) serverRunner {
 				return &mockServer{
 					started:      make(chan struct{}),
@@ -349,15 +365,12 @@ func TestRunServer(t *testing.T) {
 					listenErr:    http.ErrServerClosed,
 				}
 			},
-			wantErr: false,
 		},
 		{
 			name:       "graceful shutdown failure returns error",
 			socketPath: "/tmp/notify5.sock",
 			siteName:   "Epsilon Site",
-			ctxBuilder: func(_ *testing.T) (context.Context, context.CancelFunc) {
-				return context.WithCancel(context.Background())
-			},
+			ctxBuilder: func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
 			srvBuilder: func(cancel context.CancelFunc) serverRunner {
 				return &mockServer{
 					started:      make(chan struct{}),
@@ -374,12 +387,10 @@ func TestRunServer(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := tt.ctxBuilder(t)
+			ctx, cancel := tt.ctxBuilder()
 			defer cancel()
 
-			srv := tt.srvBuilder(cancel)
-			err := runServer(ctx, srv, tt.socketPath, tt.siteName)
-
+			err := runServer(ctx, tt.srvBuilder(cancel), tt.socketPath, tt.siteName)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("runServer() error = %v, wantErr = %v", err, tt.wantErr)
 			}
@@ -391,24 +402,18 @@ func TestRunServer(t *testing.T) {
 }
 
 func TestDefaultFactories(t *testing.T) {
-	cfg := &config.Config{
-		SocketPath: "/tmp/default_factory.sock",
-		SiteName:   "Zeta Site",
-	}
-	r := router.NewRouter(cfg, nil)
+	cfg := &config.Config{SiteName: "Zeta Site"}
+	r := router.NewRouter(cfg, nil, nil)
 	limiter := ratelimit.NewLimiter(10, 5)
-	srv := defaultNewServer(cfg, r, limiter)
-	if srv == nil {
+	if srv := defaultNewServer(config.DefaultSocketPath, cfg, r, limiter); srv == nil {
 		t.Fatal("expected non-nil server")
 	}
-}
-
-func mockHealthyCheck(_ context.Context, _ string) error {
-	return nil
-}
-
-func mockFailingCheck(_ context.Context, _ string) error {
-	return errors.New("socket unreachable")
+	if d := defaultDialer(); d == nil {
+		t.Fatal("expected non-nil default dialer")
+	}
+	if client := defaultNewHTTPClient(config.DefaultSocketPath); client == nil {
+		t.Fatal("expected non-nil http client")
+	}
 }
 
 func TestIsHealthcheckArg(t *testing.T) {
@@ -416,64 +421,18 @@ func TestIsHealthcheckArg(t *testing.T) {
 		arg  string
 		want bool
 	}{
-		{"healthcheck", true},
-		{"-healthcheck", true},
-		{"--healthcheck", true},
-		{"status", false},
-		{"--help", false},
-		{"", false},
+		{arg: "healthcheck", want: true},
+		{arg: "-healthcheck", want: true},
+		{arg: "--healthcheck", want: true},
+		{arg: "status", want: false},
+		{arg: "--help", want: false},
+		{arg: "", want: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.arg, func(t *testing.T) {
 			if got := isHealthcheckArg(tt.arg); got != tt.want {
 				t.Fatalf("isHealthcheckArg(%q) = %v, want %v", tt.arg, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestResolveHealthcheckSocket(t *testing.T) {
-	origArgs := os.Args
-	defer func() { os.Args = origArgs }()
-
-	tests := []struct {
-		name      string
-		extraArg  string
-		envSocket string
-		want      string
-	}{
-		{
-			name:      "cli argument priority",
-			extraArg:  "/tmp/custom_cli.sock",
-			envSocket: "/tmp/custom_env_cli.sock",
-			want:      "/tmp/custom_cli.sock",
-		},
-		{
-			name:      "environment variable priority",
-			extraArg:  "",
-			envSocket: "/tmp/custom_env_var.sock",
-			want:      "/tmp/custom_env_var.sock",
-		},
-		{
-			name:      "default fallback",
-			extraArg:  "",
-			envSocket: "",
-			want:      defaultSocketPath,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.extraArg != "" {
-				os.Args = []string{"test-bin", "cmd-arg", tt.extraArg}
-			} else {
-				os.Args = []string{"test-bin", "cmd-arg"}
-			}
-			t.Setenv("NOTIFY_SOCKET_PATH", tt.envSocket)
-
-			if got := resolveHealthcheckSocket(); got != tt.want {
-				t.Fatalf("resolveHealthcheckSocket() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -575,30 +534,19 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func TestDefaultDialer(t *testing.T) {
-	d := defaultDialer()
-	if d == nil {
-		t.Fatal("expected non-nil default dialer")
-	}
-}
-
-func TestDefaultNewHTTPClient(t *testing.T) {
-	client := defaultNewHTTPClient(defaultSocketPath)
-	if client == nil {
-		t.Fatal("expected non-nil http client")
-	}
-}
-
 func TestDefaultDialContext(t *testing.T) {
 	origDialer := newDialer
-	defer func() { newDialer = origDialer }()
+	t.Cleanup(func() {
+		newDialer = origDialer
+		mockDialerInstance = nil
+	})
 
 	serverConn, clientConn := net.Pipe()
-	defer func() {
+	t.Cleanup(func() {
 		if cErr := serverConn.Close(); cErr != nil {
 			t.Errorf("close server conn: %v", cErr)
 		}
-	}()
+	})
 
 	tests := []struct {
 		conn      net.Conn
@@ -607,27 +555,16 @@ func TestDefaultDialContext(t *testing.T) {
 		errSubstr string
 		wantErr   bool
 	}{
-		{
-			conn:    clientConn,
-			dialErr: nil,
-			name:    "successful dial returns connection",
-			wantErr: false,
-		},
-		{
-			conn:      nil,
-			dialErr:   errors.New("socket unreachable"),
-			name:      "failed dial returns wrapped error",
-			errSubstr: "dial unix socket",
-			wantErr:   true,
-		},
+		{name: "successful dial returns connection", conn: clientConn},
+		{name: "failed dial returns wrapped error", dialErr: errors.New("socket unreachable"), errSubstr: "dial unix socket", wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := &mockContextDialer{conn: tt.conn, err: tt.dialErr}
-			newDialer = func() contextDialer { return mock }
+			mockDialerInstance = &mockContextDialer{conn: tt.conn, err: tt.dialErr}
+			newDialer = mockNewDialer
 
-			conn, err := defaultDialContext(context.Background(), defaultSocketPath)
+			conn, err := defaultDialContext(context.Background(), config.DefaultSocketPath)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("defaultDialContext() error = %v, wantErr = %v", err, tt.wantErr)
 			}
@@ -646,10 +583,10 @@ func TestDefaultDialContext(t *testing.T) {
 func TestDefaultHealthcheck(t *testing.T) {
 	origDialer := socketDialer
 	origHTTPClient := newHTTPClient
-	defer func() {
+	t.Cleanup(func() {
 		socketDialer = origDialer
 		newHTTPClient = origHTTPClient
-	}()
+	})
 
 	tests := []struct {
 		name        string
@@ -658,43 +595,17 @@ func TestDefaultHealthcheck(t *testing.T) {
 		closeErr    bool
 		wantErr     bool
 	}{
-		{
-			name:        "healthy server returns nil",
-			errSubstr:   "",
-			handlerCode: http.StatusOK,
-			closeErr:    false,
-			wantErr:     false,
-		},
-		{
-			name:        "unhealthy server returns error",
-			errSubstr:   "healthcheck unhealthy status code",
-			handlerCode: http.StatusServiceUnavailable,
-			closeErr:    false,
-			wantErr:     true,
-		},
-		{
-			name:        "close error returns wrapped error",
-			errSubstr:   "close healthcheck response",
-			handlerCode: http.StatusOK,
-			closeErr:    true,
-			wantErr:     true,
-		},
+		{name: "healthy server returns nil", handlerCode: http.StatusOK},
+		{name: "unhealthy server returns error", handlerCode: http.StatusServiceUnavailable, errSubstr: "healthcheck unhealthy status code", wantErr: true},
+		{name: "close error returns wrapped error", handlerCode: http.StatusOK, closeErr: true, errSubstr: "close healthcheck response", wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.closeErr {
-				newHTTPClient = func(_ string) *http.Client {
-					return &http.Client{
-						Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-							return &http.Response{
-								StatusCode: http.StatusOK,
-								Body:       &errCloser{Reader: strings.NewReader(`{"status":"ok"}`)},
-							}, nil
-						}),
-					}
-				}
+				newHTTPClient = mockCloseErrHTTPClient
 			} else {
+				newHTTPClient = defaultNewHTTPClient
 				listener, cleanup := startMockHealthServer(t, tt.handlerCode)
 				defer cleanup()
 				socketDialer = listener.DialContext
@@ -703,7 +614,7 @@ func TestDefaultHealthcheck(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 
-			err := defaultHealthcheck(ctx, defaultSocketPath)
+			err := defaultHealthcheck(ctx, config.DefaultSocketPath)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("defaultHealthcheck() error = %v, wantErr = %v", err, tt.wantErr)
 			}
@@ -715,9 +626,9 @@ func TestDefaultHealthcheck(t *testing.T) {
 
 	t.Run("nil context returns request creation error", func(t *testing.T) {
 		var nilCtx context.Context
-		nilContextErr := defaultHealthcheck(nilCtx, defaultSocketPath)
-		if nilContextErr == nil || !strings.Contains(nilContextErr.Error(), "create healthcheck request") {
-			t.Fatalf("expected create healthcheck request error, got %v", nilContextErr)
+		err := defaultHealthcheck(nilCtx, config.DefaultSocketPath)
+		if err == nil || !strings.Contains(err.Error(), "create healthcheck request") {
+			t.Fatalf("expected create healthcheck request error, got %v", err)
 		}
 	})
 }
@@ -729,54 +640,5 @@ func TestDefaultHealthcheck_InvalidSocket(t *testing.T) {
 	err := defaultHealthcheck(ctx, filepath.Join(t.TempDir(), "nonexistent.sock"))
 	if err == nil || !strings.Contains(err.Error(), "healthcheck probe failed") {
 		t.Fatalf("expected probe failure, got %v", err)
-	}
-}
-
-func TestMainHealthcheck(t *testing.T) {
-	origArgs := os.Args
-	origExit := osExit
-	origHealth := healthcheck
-	defer func() {
-		os.Args = origArgs
-		osExit = origExit
-		healthcheck = origHealth
-	}()
-
-	osExit = mockExit
-
-	tests := []struct {
-		checkFunc    func(context.Context, string) error
-		name         string
-		wantExitCode int
-	}{
-		{
-			checkFunc:    mockHealthyCheck,
-			name:         "successful probe exits with code 0",
-			wantExitCode: 0,
-		},
-		{
-			checkFunc:    mockFailingCheck,
-			name:         "failed probe exits with code 1",
-			wantExitCode: 1,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			testExited = false
-			testExitCode = -1
-
-			os.Args = []string{"test-probe", "healthcheck"}
-			healthcheck = tt.checkFunc
-
-			main()
-
-			if !testExited {
-				t.Fatal("expected main to exit")
-			}
-			if testExitCode != tt.wantExitCode {
-				t.Fatalf("expected exit code %d, got %d", tt.wantExitCode, testExitCode)
-			}
-		})
 	}
 }

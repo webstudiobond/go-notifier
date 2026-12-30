@@ -141,7 +141,7 @@ func TestNtfySender_Send(t *testing.T) {
 }
 
 func TestSMTPSender_BuildMIMEMessage(t *testing.T) {
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Host:     "smtp.example.com",
 		Port:     465,
 		Mail:     "noreply@example.com",
@@ -186,7 +186,7 @@ func TestSMTPSender_BuildMIMEMessage(t *testing.T) {
 }
 
 func TestSMTPSender_BuildMIMEMessage_NonASCII(t *testing.T) {
-	cfg := config.SMTPConfig{
+	cfg := config.SMTPAccountConfig{
 		Host:     "smtp.example.org",
 		Port:     587,
 		Mail:     "noreply@example.org",
@@ -230,6 +230,9 @@ func TestMessage_HasRecipients_And_ExtractEmailAddress(t *testing.T) {
 		{name: "to_only", msg: &Message{To: []string{"to@alpha.example"}}, want: true},
 		{name: "cc_only", msg: &Message{CC: []string{"cc@beta.example"}}, want: true},
 		{name: "bcc_only", msg: &Message{BCC: []string{"bcc@gamma.example"}}, want: true},
+		{name: "blank_to_only", msg: &Message{To: []string{" ", ""}}, want: false},
+		{name: "control_characters_only", msg: &Message{CC: []string{"\r\n\x00"}}, want: false},
+		{name: "blank_to_with_valid_bcc", msg: &Message{To: []string{""}, BCC: []string{"bcc@delta.example"}}, want: true},
 	}
 
 	for _, tt := range hasRecipientsTests {
@@ -256,6 +259,41 @@ func TestMessage_HasRecipients_And_ExtractEmailAddress(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := ExtractEmailAddress(tt.raw); got != tt.want {
 				t.Errorf("ExtractEmailAddress(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMessage_UniqueRecipients(t *testing.T) {
+	tests := []struct {
+		msg  *Message
+		name string
+		want []string
+	}{
+		{name: "nil_message", msg: nil, want: nil},
+		{name: "empty_message", msg: &Message{}, want: nil},
+		{name: "blank_and_control_only", msg: &Message{To: []string{" ", "\r\n\x00"}, CC: []string{""}}, want: nil},
+		{
+			name: "deduplicates_case_insensitively_preserving_first_case_and_order",
+			msg: &Message{
+				To:  []string{"Alice <Alice@Alpha.Example>", " ", "bob@beta.example"},
+				CC:  []string{"alice@alpha.example", "Carol <Carol@Gamma.Example>"},
+				BCC: []string{"BOB@BETA.EXAMPLE", "dave@delta.example"},
+			},
+			want: []string{"Alice@Alpha.Example", "bob@beta.example", "Carol@Gamma.Example", "dave@delta.example"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.msg.UniqueRecipients()
+			if len(got) != len(tt.want) {
+				t.Fatalf("UniqueRecipients() = %v, want %v", got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("UniqueRecipients()[%d] = %q, want %q", i, got[i], tt.want[i])
+				}
 			}
 		})
 	}

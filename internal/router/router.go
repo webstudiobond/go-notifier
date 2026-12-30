@@ -1,12 +1,14 @@
-// Package router manages privacy filtering and multi-channel message dispatching.
+// Package router manages recipient-based routing and multi-channel message dispatching.
 package router
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -16,76 +18,110 @@ import (
 )
 
 // ErrMissingSMTPRecipients indicates that SMTP delivery was requested without any recipient addresses.
-var ErrMissingSMTPRecipients = errors.New("cannot deliver mail: recipient list (to) is required for SMTP delivery")
+var ErrMissingSMTPRecipients = errors.New("cannot deliver mail: recipient list (to, cc, or bcc) is required for SMTP delivery")
 
-// Router handles recipient segregation, route matching, and concurrent channel dispatch.
-type Router struct {
-	adminEmails         map[string]struct{}
-	senders             map[string]sender.Sender
-	routes              []config.RouteRule
-	defaultChannels     []string
-	adminFilterRequired bool
-	smtpEnabled         bool
+// MessengerTarget identifies a registered messenger channel and whether attachments should be forwarded.
+type MessengerTarget struct {
+	Name            string
+	SendAttachments bool
 }
 
-// NewRouter constructs an initialized Router instance.
-func NewRouter(cfg *config.Config, senders map[string]sender.Sender) *Router {
-	emailMap := make(map[string]struct{}, len(cfg.AdminEmails))
-	for _, em := range cfg.AdminEmails {
-		clean := strings.ToLower(strings.TrimSpace(em))
-		if clean != "" {
-			emailMap[clean] = struct{}{}
+// Router maps incoming email recipients to messenger channels and dispatches messages concurrently.
+type Router struct {
+	smtpSender   sender.Sender
+	channels     map[string]sender.Sender
+	emailToGroup map[string]*config.RouteGroup
+}
+
+// NewRouter constructs an initialized Router instance indexed by normalized recipient email addresses.
+func NewRouter(cfg *config.Config, smtpSender sender.Sender, channels map[string]sender.Sender) *Router {
+	return &Router{
+		smtpSender:   smtpSender,
+		channels:     maps.Clone(channels),
+		emailToGroup: indexRouteGroups(cfg),
+	}
+}
+
+func indexRouteGroups(cfg *config.Config) map[string]*config.RouteGroup {
+	if cfg == nil {
+		return nil
+	}
+	total := 0
+	for _, group := range cfg.Routing {
+		total += len(group.Emails)
+	}
+	index := make(map[string]*config.RouteGroup, total)
+	for i := range cfg.Routing {
+		group := &cfg.Routing[i]
+		for _, email := range group.Emails {
+			if clean := strings.ToLower(strings.TrimSpace(email)); clean != "" {
+				index[clean] = group
+			}
 		}
 	}
-
-	return &Router{
-		senders:             senders,
-		adminEmails:         emailMap,
-		routes:              cfg.Routes,
-		defaultChannels:     cfg.DefaultChannels,
-		adminFilterRequired: cfg.AdminFilterRequired,
-		smtpEnabled:         cfg.SMTPEnabled,
-	}
+	return index
 }
 
-func (r *Router) hasAdminAddress(addrs []string) bool {
-	for _, recipient := range addrs {
-		clean := strings.ToLower(sender.ExtractEmailAddress(recipient))
-		if clean == "" {
+func selectGroupTarget(group *config.RouteGroup, subject string) *config.DeliveryTarget {
+	for _, rule := range group.Rules {
+		if rule.MatchRegex != nil && rule.MatchRegex.MatchString(subject) {
+			return &config.DeliveryTarget{
+				Channels:    rule.Channels,
+				Attachments: rule.Attachments,
+			}
+		}
+	}
+	return group.Default
+}
+
+// ResolveMessengerTargets resolves unique, deterministically ordered messenger targets for a message.
+func (r *Router) ResolveMessengerTargets(msg *sender.Message) []MessengerTarget {
+	if msg == nil || len(r.emailToGroup) == 0 || len(r.channels) == 0 {
+		return nil
+	}
+
+	merged := make(map[string]bool)
+	evaluated := make(map[*config.RouteGroup]struct{})
+
+	for _, recipient := range msg.UniqueRecipients() {
+		group, ok := r.emailToGroup[strings.ToLower(recipient)]
+		if !ok {
 			continue
 		}
-		if _, exists := r.adminEmails[clean]; exists {
-			return true
+		if _, seen := evaluated[group]; seen {
+			continue
 		}
-	}
-	return false
-}
+		evaluated[group] = struct{}{}
 
-// IsAdminNotification reports whether any recipient across To, CC, or BCC matches the explicit admin email list.
-func (r *Router) IsAdminNotification(msg *sender.Message) bool {
-	if len(r.adminEmails) == 0 || msg == nil {
-		return false
-	}
+		target := selectGroupTarget(group, msg.Subject)
+		if target == nil {
+			continue
+		}
 
-	return r.hasAdminAddress(msg.To) || r.hasAdminAddress(msg.CC) || r.hasAdminAddress(msg.BCC)
-}
-
-// ResolveTargets determines target channels and attachment delivery status for a message.
-func (r *Router) ResolveTargets(msg *sender.Message) (targets []string, sendAttachments bool) {
-	if r.smtpEnabled && r.adminFilterRequired && !r.IsAdminNotification(msg) {
-		return []string{"smtp"}, true
-	}
-
-	for _, route := range r.routes {
-		if route.MatchRegex != nil && route.MatchRegex.MatchString(msg.Subject) {
-			if len(route.Targets) > 0 {
-				return route.Targets, route.SendAttachments
+		for _, name := range target.Channels {
+			if _, exists := r.channels[name]; !exists {
+				slog.Debug("skipping unregistered channel", "channel", name)
+				continue
 			}
-			return r.defaultChannels, route.SendAttachments
+			merged[name] = merged[name] || target.Attachments
 		}
 	}
 
-	return r.defaultChannels, false
+	if len(merged) == 0 {
+		return nil
+	}
+
+	targets := make([]MessengerTarget, 0, len(merged))
+	for name, sendAttachments := range merged {
+		targets = append(targets, MessengerTarget{
+			Name:            name,
+			SendAttachments: sendAttachments,
+		})
+	}
+	slices.SortFunc(targets, func(a, b MessengerTarget) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return targets
 }
 
 func hasHTMLAttachment(attachments []sender.Attachment) bool {
@@ -123,64 +159,62 @@ func prepareMessengerMessage(msg *sender.Message, sendAttachments bool) *sender.
 	return res
 }
 
-// Dispatch concurrently routes and delivers a message to all resolved channels.
+type dispatchJob struct {
+	driver          sender.Sender
+	payload         *sender.Message
+	name            string
+	sendAttachments bool
+}
+
+// Dispatch delivers a message concurrently to the mandatory SMTP sender and all matched messenger channels.
 func (r *Router) Dispatch(ctx context.Context, msg *sender.Message) error {
-	targets, sendAttachments := r.ResolveTargets(msg)
-	if len(targets) == 0 {
-		return errors.New("no active channels resolved for delivery")
+	if msg == nil || !msg.HasRecipients() {
+		return ErrMissingSMTPRecipients
+	}
+	if r.smtpSender == nil {
+		return errors.New("smtp sender is not configured")
 	}
 
+	targets := r.ResolveMessengerTargets(msg)
 	slog.Debug(
 		"resolved notification targets",
 		"subject", msg.Subject,
-		"is_admin", r.IsAdminNotification(msg),
-		"targets", targets,
-		"send_attachments", sendAttachments,
+		"messenger_count", len(targets),
 	)
 
-	smtpIdx := slices.Index(targets, "smtp")
-	if smtpIdx >= 0 && !msg.HasRecipients() {
-		if len(targets) == 1 {
-			return ErrMissingSMTPRecipients
-		}
-		slog.Debug("skipping smtp channel because no recipients were provided", "subject", msg.Subject)
-		targets = slices.Delete(slices.Clone(targets), smtpIdx, smtpIdx+1)
+	smtpName := r.smtpSender.Name()
+	if smtpName == "" {
+		smtpName = "smtp"
 	}
 
+	jobs := make([]dispatchJob, 0, len(targets)+1)
+	jobs = append(jobs, dispatchJob{
+		driver:          r.smtpSender,
+		payload:         msg,
+		name:            smtpName,
+		sendAttachments: true,
+	})
+	for _, target := range targets {
+		jobs = append(jobs, dispatchJob{
+			driver:          r.channels[target.Name],
+			payload:         prepareMessengerMessage(msg, target.SendAttachments),
+			name:            target.Name,
+			sendAttachments: target.SendAttachments,
+		})
+	}
+
+	errs := make([]error, len(jobs))
 	var wg sync.WaitGroup
-	var errMu sync.Mutex
-	var errs []error
-
-	for _, targetName := range targets {
-		s, exists := r.senders[targetName]
-		if !exists {
-			slog.Debug("skipping unregistered channel", "channel", targetName)
-			continue
-		}
-
-		targetMsg := msg
-		if targetName != "smtp" {
-			targetMsg = prepareMessengerMessage(msg, sendAttachments)
-		}
-
-		wg.Add(1)
-		go func(drv sender.Sender, payload *sender.Message) {
-			defer wg.Done()
-			if err := drv.Send(ctx, payload, sendAttachments); err != nil {
-				slog.Debug("channel delivery failed", "channel", drv.Name(), "error", err)
-				errMu.Lock()
-				errs = append(errs, fmt.Errorf("sender %s error: %w", drv.Name(), err))
-				errMu.Unlock()
+	for i, job := range jobs {
+		wg.Go(func() {
+			if err := job.driver.Send(ctx, job.payload, job.sendAttachments); err != nil {
+				slog.Debug("channel delivery failed", "channel", job.name, "error", err)
+				errs[i] = fmt.Errorf("sender %s error: %w", job.name, err)
 				return
 			}
-			slog.Debug("channel delivery succeeded", "channel", drv.Name())
-		}(s, targetMsg)
+			slog.Debug("channel delivery succeeded", "channel", job.name)
+		})
 	}
-
 	wg.Wait()
-
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
+	return errors.Join(errs...)
 }

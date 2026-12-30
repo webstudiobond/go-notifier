@@ -58,12 +58,19 @@ type Server struct {
 }
 
 // NewServer initializes a new Server instance.
-func NewServer(cfg *config.Config, r *router.Router, l *ratelimit.Limiter) *Server {
+func NewServer(socketPath string, cfg *config.Config, r *router.Router, l *ratelimit.Limiter) *Server {
+	if socketPath == "" {
+		socketPath = config.DefaultSocketPath
+	}
+	maxMB := 0
+	if cfg != nil {
+		maxMB = cfg.MaxAttachmentSizeMB
+	}
 	s := &Server{
 		router:     r,
 		limiter:    l,
-		socketPath: cfg.SocketPath,
-		maxMB:      cfg.MaxAttachmentSizeMB,
+		socketPath: socketPath,
+		maxMB:      maxMB,
 	}
 
 	mux := http.NewServeMux()
@@ -102,10 +109,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	s.listener = ln
 
 	if err := socketChmod(s.socketPath, 0o600); err != nil {
+		chmodErr := fmt.Errorf("chmod socket file: %w", err)
 		if closeErr := ln.Close(); closeErr != nil {
-			return fmt.Errorf("%w: close listener: %w", err, closeErr)
+			return errors.Join(chmodErr, fmt.Errorf("close listener: %w", closeErr))
 		}
-		return fmt.Errorf("chmod socket file: %w", err)
+		return chmodErr
 	}
 
 	return s.Serve(ln)
@@ -174,8 +182,14 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(msg.Subject) == "" &&
 		strings.TrimSpace(msg.BodyText) == "" &&
 		strings.TrimSpace(msg.BodyHTML) == "" {
-		slog.Warn("rejected empty notification", "to", msg.To, "cc", msg.CC, "bcc", msg.BCC)
+		slog.Warn("rejected empty notification")
 		writeJSON(w, http.StatusBadRequest, responsePayload{Error: "empty notification: subject or body is required"})
+		return
+	}
+
+	if !msg.HasRecipients() {
+		slog.Warn("notification rejected: missing smtp recipients", "subject", msg.Subject)
+		writeJSON(w, http.StatusBadRequest, responsePayload{Error: router.ErrMissingSMTPRecipients.Error()})
 		return
 	}
 
@@ -198,13 +212,8 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if err := s.router.Dispatch(r.Context(), &msg); err != nil {
-		if errors.Is(err, router.ErrMissingSMTPRecipients) {
-			slog.Warn("notification rejected: missing smtp recipients", "subject", msg.Subject, "error", err)
-			writeJSON(w, http.StatusBadRequest, responsePayload{Error: err.Error()})
-			return
-		}
 		slog.Error("notification dispatch failed", "subject", msg.Subject, "error", err)
-		writeJSON(w, http.StatusBadGateway, responsePayload{Error: "dispatch failed: " + err.Error()})
+		writeJSON(w, http.StatusBadGateway, responsePayload{Error: "dispatch failed"})
 		return
 	}
 
