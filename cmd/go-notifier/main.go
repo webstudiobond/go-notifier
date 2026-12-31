@@ -103,14 +103,38 @@ func isHealthcheckArg(arg string) bool {
 }
 
 var (
-	newServer     = defaultNewServer
-	runDaemon     = defaultRun
-	newDialer     = defaultDialer
-	socketDialer  = defaultDialContext
-	newHTTPClient = defaultNewHTTPClient
-	healthcheck   = defaultHealthcheck
-	osExit        = os.Exit
+	newServer      = defaultNewServer
+	runDaemon      = defaultRun
+	validateConfig = defaultValidate
+	newDialer      = defaultDialer
+	socketDialer   = defaultDialContext
+	newHTTPClient  = defaultNewHTTPClient
+	healthcheck    = defaultHealthcheck
+	osExit         = os.Exit
 )
+
+func runCommand(args []string) int {
+	if len(args) == 1 {
+		switch {
+		case isHealthcheckArg(args[0]):
+			ctx, cancel := context.WithTimeout(context.Background(), healthcheckTimeout)
+			defer cancel()
+			if err := healthcheck(ctx, config.DefaultSocketPath); err != nil {
+				slog.Error("healthcheck failed", "error", err)
+				return 1
+			}
+			return 0
+		case args[0] == "validate":
+			if err := validateConfig(config.DefaultConfigPath); err != nil {
+				slog.Error("configuration validation failed", "error", err)
+				return 1
+			}
+			return 0
+		}
+	}
+	slog.Error("invalid command-line arguments", "usage", "go-notifier [healthcheck|validate]")
+	return 1
+}
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
@@ -118,16 +142,8 @@ func main() {
 	}))
 	slog.SetDefault(logger)
 
-	if len(os.Args) > 1 && isHealthcheckArg(os.Args[1]) {
-		ctx, cancel := context.WithTimeout(context.Background(), healthcheckTimeout)
-		defer cancel()
-
-		if err := healthcheck(ctx, config.DefaultSocketPath); err != nil {
-			slog.Error("healthcheck failed", "error", err)
-			osExit(1)
-			return
-		}
-		osExit(0)
+	if len(os.Args) > 1 {
+		osExit(runCommand(os.Args[1:]))
 		return
 	}
 
@@ -135,6 +151,26 @@ func main() {
 		slog.Error("daemon terminated with error", "error", err)
 		osExit(1)
 	}
+}
+
+func logConfigSummary(message string, cfg *config.Config) {
+	slog.Info(
+		message,
+		"site_name", cfg.SiteName,
+		"log_level", cfg.LogLevel,
+		"smtp_backup_enabled", cfg.SMTP.Backup != nil,
+		"channels_count", len(cfg.Channels),
+		"routing_groups_count", len(cfg.Routing),
+	)
+}
+
+func defaultValidate(configPath string) error {
+	cfg, err := config.LoadConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("load configuration: %w", err)
+	}
+	logConfigSummary("configuration is valid", cfg)
+	return nil
 }
 
 func buildChannelSenders(cfg *config.Config) map[string]sender.Sender {
@@ -162,14 +198,7 @@ func defaultRun(configPath, socketPath string) error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
-	slog.Info(
-		"configuration loaded",
-		"site_name", cfg.SiteName,
-		"log_level", cfg.LogLevel,
-		"smtp_backup_enabled", cfg.SMTP.Backup != nil,
-		"channels_count", len(cfg.Channels),
-		"routing_groups_count", len(cfg.Routing),
-	)
+	logConfigSummary("configuration loaded", cfg)
 
 	var smtpSender sender.Sender = sender.NewSMTPSender(&cfg.SMTP.Primary, cfg.SiteName)
 	if cfg.SMTP.Backup != nil {

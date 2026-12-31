@@ -60,6 +60,18 @@ func mockRunDaemonError(_, _ string) error {
 	return errors.New("simulated daemon error")
 }
 
+func mockUnexpectedDaemonRun(_, _ string) error {
+	return errors.New("daemon must not start for invalid cli arguments")
+}
+
+func mockValidateSuccess(_ string) error {
+	return nil
+}
+
+func mockValidateError(_ string) error {
+	return errors.New("invalid config")
+}
+
 func mockHealthyCheck(_ context.Context, _ string) error {
 	return nil
 }
@@ -180,21 +192,24 @@ func TestMain(t *testing.T) {
 	origExit := osExit
 	origRun := runDaemon
 	origHealth := healthcheck
+	origValidate := validateConfig
 	t.Cleanup(func() {
 		os.Args = origArgs
 		osExit = origExit
 		runDaemon = origRun
 		healthcheck = origHealth
+		validateConfig = origValidate
 	})
 
 	tests := []struct {
-		runFunc    func(string, string) error
-		checkFunc  func(context.Context, string) error
-		name       string
-		wantLog    string
-		args       []string
-		wantCode   int
-		wantExited bool
+		runFunc         func(string, string) error
+		checkFunc       func(context.Context, string) error
+		name            string
+		wantLog         string
+		args            []string
+		wantCode        int
+		wantExited      bool
+		wantInvalidArgs bool
 	}{
 		{
 			name:       "daemon success does not call exit",
@@ -223,6 +238,30 @@ func TestMain(t *testing.T) {
 			wantCode:   1,
 			wantLog:    "healthcheck failed",
 		},
+		{
+			name:            "unknown command exits with code 1 without starting daemon",
+			args:            []string{"validte"},
+			runFunc:         mockUnexpectedDaemonRun,
+			wantExited:      true,
+			wantCode:        1,
+			wantInvalidArgs: true,
+		},
+		{
+			name:            "flag form validate is rejected",
+			args:            []string{"--validate"},
+			runFunc:         mockUnexpectedDaemonRun,
+			wantExited:      true,
+			wantCode:        1,
+			wantInvalidArgs: true,
+		},
+		{
+			name:            "extra arguments are rejected",
+			args:            []string{"status", "extra"},
+			runFunc:         mockUnexpectedDaemonRun,
+			wantExited:      true,
+			wantCode:        1,
+			wantInvalidArgs: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -233,6 +272,7 @@ func TestMain(t *testing.T) {
 			os.Args = append([]string{"go-notifier"}, tt.args...)
 			runDaemon = tt.runFunc
 			healthcheck = tt.checkFunc
+			validateConfig = nil
 			t.Setenv("NOTIFY_LOG_LEVEL", "debug")
 
 			out := captureStdout(t, main)
@@ -243,8 +283,135 @@ func TestMain(t *testing.T) {
 			if tt.wantExited && testExitCode != tt.wantCode {
 				t.Fatalf("exit code = %d, want %d", testExitCode, tt.wantCode)
 			}
+			wantLog := tt.wantLog
+			if tt.wantInvalidArgs {
+				wantLog = "invalid command-line arguments"
+			}
+			if wantLog != "" && !strings.Contains(out, wantLog) {
+				t.Fatalf("expected log %q, got %s", wantLog, out)
+			}
+		})
+	}
+}
+
+func TestMain_Validate(t *testing.T) {
+	origArgs := os.Args
+	origExit := osExit
+	origValidate := validateConfig
+	t.Cleanup(func() {
+		os.Args = origArgs
+		osExit = origExit
+		validateConfig = origValidate
+	})
+
+	tests := []struct {
+		validateFunc func(string) error
+		name         string
+		wantLog      string
+		wantCode     int
+	}{
+		{
+			name:         "validate success exits with code 0",
+			validateFunc: mockValidateSuccess,
+			wantCode:     0,
+		},
+		{
+			name:         "validate failure exits with code 1",
+			validateFunc: mockValidateError,
+			wantCode:     1,
+			wantLog:      "configuration validation failed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testExited = false
+			testExitCode = -1
+			osExit = mockExit
+			os.Args = []string{"go-notifier", "validate"}
+			validateConfig = tt.validateFunc
+			t.Setenv("NOTIFY_LOG_LEVEL", "debug")
+
+			out := captureStdout(t, main)
+
+			if !testExited {
+				t.Fatalf("expected exit call (out=%s)", out)
+			}
+			if testExitCode != tt.wantCode {
+				t.Fatalf("exit code = %d, want %d", testExitCode, tt.wantCode)
+			}
 			if tt.wantLog != "" && !strings.Contains(out, tt.wantLog) {
 				t.Fatalf("expected log %q, got %s", tt.wantLog, out)
+			}
+		})
+	}
+}
+
+func TestDefaultValidate(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), "missing_config")
+	invalidPath := writeConfigFile(t, `{invalid json}`)
+	smtpOnlyPath := writeConfigFile(t, smtpOnlyConfigJSON)
+	fullPath := writeConfigFile(t, fullConfigJSON)
+
+	tests := []struct {
+		name       string
+		configPath string
+		wantLogs   []string
+		forbidden  []string
+		wantErr    bool
+	}{
+		{name: "missing config returns load error", configPath: missingPath, wantErr: true},
+		{name: "invalid json returns load error", configPath: invalidPath, wantErr: true},
+		{
+			name:       "smtp only config validates cleanly without secrets",
+			configPath: smtpOnlyPath,
+			wantLogs:   []string{`"msg":"configuration is valid"`, `"smtp_backup_enabled":false`},
+			forbidden:  []string{"primary-password", "mail.example.com", "noreply@example.com"},
+		},
+		{
+			name:       "full config validates cleanly without secrets",
+			configPath: fullPath,
+			wantLogs: []string{
+				`"msg":"configuration is valid"`,
+				`"smtp_backup_enabled":true`,
+				`"channels_count":3`,
+				`"routing_groups_count":1`,
+			},
+			forbidden: []string{
+				"primary-password",
+				"backup-password",
+				"FakeBotTokenForTestsOnly",
+				"syt_fake_matrix_token",
+				"tk_fake_orders",
+				"sales@example.com",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prevLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+			err := defaultValidate(tt.configPath)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("defaultValidate() error = %v, wantErr = %v", err, tt.wantErr)
+			}
+			if tt.wantErr && !strings.Contains(err.Error(), "load configuration") {
+				t.Fatalf("expected load configuration error, got %v", err)
+			}
+			output := buf.String()
+			for _, want := range tt.wantLogs {
+				if !strings.Contains(output, want) {
+					t.Errorf("expected log %q in %s", want, output)
+				}
+			}
+			for _, secret := range tt.forbidden {
+				if strings.Contains(output, secret) {
+					t.Errorf("log output leaked secret %q: %s", secret, output)
+				}
 			}
 		})
 	}
@@ -262,12 +429,11 @@ func TestDefaultRun(t *testing.T) {
 	tests := []struct {
 		name       string
 		configPath string
-		errSubstr  string
 		wantLog    string
 		wantErr    bool
 	}{
-		{name: "missing config returns load error", configPath: missingPath, wantErr: true, errSubstr: "load configuration"},
-		{name: "invalid json returns load error", configPath: invalidPath, wantErr: true, errSubstr: "load configuration"},
+		{name: "missing config returns load error", configPath: missingPath, wantErr: true},
+		{name: "invalid json returns load error", configPath: invalidPath, wantErr: true},
 		{name: "smtp only config starts cleanly", configPath: smtpOnlyPath, wantLog: `"failover_enabled":false`},
 		{name: "full config with all channel types starts cleanly", configPath: fullPath, wantLog: `"failover_enabled":true`},
 	}
@@ -286,8 +452,8 @@ func TestDefaultRun(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("defaultRun() error = %v, wantErr = %v", err, tt.wantErr)
 			}
-			if tt.errSubstr != "" && (err == nil || !strings.Contains(err.Error(), tt.errSubstr)) {
-				t.Fatalf("expected error containing %q, got %v", tt.errSubstr, err)
+			if tt.wantErr && !strings.Contains(err.Error(), "load configuration") {
+				t.Fatalf("expected load configuration error, got %v", err)
 			}
 			if tt.wantLog != "" && !strings.Contains(buf.String(), tt.wantLog) {
 				t.Fatalf("expected log %q, got %s", tt.wantLog, buf.String())

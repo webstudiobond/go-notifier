@@ -47,7 +47,13 @@ type responsePayload struct {
 	Error  string `json:"error,omitempty"`
 }
 
-const defaultDispatchTimeout = 12 * time.Second
+const (
+	defaultDispatchTimeout = 12 * time.Second
+	defaultMaxBodyBytes    = 16 * 1024 * 1024
+	maxBodyOverheadBytes   = 2 * 1024 * 1024
+	hardMaxBodyBytes       = 64 * 1024 * 1024
+	bytesPerMB             = 1024 * 1024
+)
 
 // Server manages the Unix domain socket HTTP listener and handles incoming dispatch requests.
 type Server struct {
@@ -57,6 +63,7 @@ type Server struct {
 	httpServer      *http.Server
 	socketPath      string
 	dispatchTimeout time.Duration
+	maxBodyBytes    int64
 	maxMB           int
 }
 
@@ -159,14 +166,31 @@ func (s *Server) validateAttachments(attachments []sender.Attachment) string {
 	if s.maxMB <= 0 || len(attachments) == 0 {
 		return ""
 	}
-	maxBytes := s.maxMB * 1024 * 1024
+	maxBytes := int64(hardMaxBodyBytes)
+	if s.maxMB < hardMaxBodyBytes/bytesPerMB {
+		maxBytes = int64(s.maxMB) * bytesPerMB
+	}
 	for _, att := range attachments {
-		decodedLen := base64.StdEncoding.DecodedLen(len(att.ContentBase64))
+		decodedLen := int64(base64.StdEncoding.DecodedLen(len(att.ContentBase64)))
 		if decodedLen > maxBytes {
 			return fmt.Sprintf("attachment %s exceeds size limit (%d MB)", att.Filename, s.maxMB)
 		}
 	}
 	return ""
+}
+
+func (s *Server) effectiveMaxBodyBytes() int64 {
+	if s.maxBodyBytes > 0 {
+		return s.maxBodyBytes
+	}
+	if s.maxMB <= 0 {
+		return defaultMaxBodyBytes
+	}
+	if s.maxMB >= hardMaxBodyBytes/bytesPerMB {
+		return hardMaxBodyBytes
+	}
+	limit := int64(base64.StdEncoding.EncodedLen(s.maxMB*bytesPerMB)) + maxBodyOverheadBytes
+	return min(max(limit, defaultMaxBodyBytes), hardMaxBodyBytes)
 }
 
 func (s *Server) effectiveDispatchTimeout() time.Duration {
@@ -183,8 +207,16 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	limit := s.effectiveMaxBodyBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+
 	var msg sender.Message
 	if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			slog.Warn("rejected oversized notification request", "limit_bytes", limit)
+			writeJSON(w, http.StatusRequestEntityTooLarge, responsePayload{Error: "request body exceeds size limit"})
+			return
+		}
 		slog.Warn("invalid notification request body", "error", err)
 		writeJSON(w, http.StatusBadRequest, responsePayload{Error: "invalid request body: " + err.Error()})
 		return

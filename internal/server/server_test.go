@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,6 +43,102 @@ func TestNewServer_AttachmentLimit(t *testing.T) {
 	assertEqual(t, "max MB", NewServer("", testConfig(7), nil, nil).maxMB, 7)
 	assertEqual(t, "nil config max MB", NewServer("", nil, nil, nil).maxMB, 0)
 	assertEqual(t, "dispatch timeout", NewServer("", testConfig(0), nil, nil).dispatchTimeout, 12*time.Second)
+}
+
+func TestServer_EffectiveMaxBodyBytes(t *testing.T) {
+	tests := []struct {
+		name     string
+		maxMB    int
+		override int64
+		want     int64
+	}{
+		{name: "negative max MB uses default floor", maxMB: -1, want: defaultMaxBodyBytes},
+		{name: "zero max MB uses default floor", maxMB: 0, want: defaultMaxBodyBytes},
+		{name: "small max MB uses default floor", maxMB: 1, want: defaultMaxBodyBytes},
+		{name: "default max MB uses default floor", maxMB: 10, want: defaultMaxBodyBytes},
+		{
+			name:  "elevated max MB scales with base64 overhead",
+			maxMB: 20,
+			want:  int64(base64.StdEncoding.EncodedLen(20*bytesPerMB)) + maxBodyOverheadBytes,
+		},
+		{name: "ceiling boundary caps at hard max", maxMB: 64, want: hardMaxBodyBytes},
+		{name: "huge max MB caps at hard max without overflow", maxMB: math.MaxInt, want: hardMaxBodyBytes},
+		{name: "explicit override takes precedence", maxMB: 10, override: 256, want: 256},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewServer("", testConfig(tt.maxMB), nil, nil)
+			srv.maxBodyBytes = tt.override
+			assertEqual(t, "effective max body bytes", srv.effectiveMaxBodyBytes(), tt.want)
+		})
+	}
+}
+
+func TestServer_HandleNotify_OversizedRequestBody(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantError  string
+		wantStatus int
+		wantSMTP   int
+		wantWarn   bool
+	}{
+		{
+			name:       "payload exceeding body limit returns 413 without leaking recipient",
+			body:       `{"to":["victim@hidden.example"],"subject":"Oversized","body_text":"` + strings.Repeat("x", 160) + `"}`,
+			wantStatus: http.StatusRequestEntityTooLarge,
+			wantError:  "request body exceeds size limit",
+			wantWarn:   true,
+		},
+		{
+			name:       "payload within body limit succeeds",
+			body:       `{"to":["ok@alpha.example"],"subject":"Ok","body_text":"Hello"}`,
+			wantStatus: http.StatusOK,
+			wantSMTP:   1,
+		},
+		{
+			name:       "malformed json within body limit returns bad request",
+			body:       `{invalid`,
+			wantStatus: http.StatusBadRequest,
+			wantError:  "invalid request body",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			smtp := newMockSender("smtp", nil)
+			cfg := testConfig(10)
+			srv := NewServer("", cfg, router.NewRouter(cfg, smtp, nil), ratelimit.NewLimiter(10, 10))
+			srv.maxBodyBytes = 128
+			logs := captureLogs(t, slog.LevelWarn)
+
+			rec := postNotify(srv, "/notify", tt.body)
+
+			assertEqual(t, "status", rec.Code, tt.wantStatus)
+			payload := decodeResponse(t, rec)
+			if tt.wantError != "" {
+				assertEqual(t, "error", strings.Contains(payload.Error, tt.wantError), true)
+			}
+			assertEqual(t, "smtp calls", smtp.calls(), tt.wantSMTP)
+			if tt.wantWarn {
+				assertEqual(t, "exact 413 error", payload.Error, "request body exceeds size limit")
+				assertEqual(t, "warn message", strings.Contains(logs.String(), `"msg":"rejected oversized notification request"`), true)
+				assertEqual(t, "limit logged", strings.Contains(logs.String(), `"limit_bytes":128`), true)
+				assertEqual(t, "recipient redacted", strings.Contains(logs.String(), "victim@hidden.example"), false)
+				assertEqual(t, "body redacted", strings.Contains(logs.String(), "xxxxxxxx"), false)
+			}
+		})
+	}
+}
+
+func TestServer_ValidateAttachments_HugeMaxMBNoOverflow(t *testing.T) {
+	srv := NewServer("", testConfig(math.MaxInt), nil, nil)
+	att := []sender.Attachment{{
+		Filename:      "small.txt",
+		ContentBase64: base64.StdEncoding.EncodeToString([]byte("small payload")),
+	}}
+	assertEqual(t, "validation error", srv.validateAttachments(att), "")
 }
 
 func TestServer_HandleNotify_DispatchTimeout(t *testing.T) {
