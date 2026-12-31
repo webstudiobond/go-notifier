@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -82,8 +83,55 @@ func TestRouter_ResolvesNothingWithoutRoutingOrChannels(t *testing.T) {
 	}
 }
 
+func TestRouter_ResolveMessengerTargets_SkipsNilDrivers(t *testing.T) {
+	cfg := &config.Config{Routing: opsRouting}
+	tests := []struct {
+		name     string
+		channels map[string]sender.Sender
+		want     string
+	}{
+		{
+			name:     "only nil drivers resolve nothing",
+			channels: withNilDrivers(newMockChannels("tg", "ntfy", "matrix").senders(), "tg", "ntfy", "matrix"),
+		},
+		{
+			name:     "nil drivers are skipped while live ones resolve",
+			channels: withNilDrivers(newMockChannels("tg", "ntfy", "matrix").senders(), "tg", "matrix"),
+			want:     "ntfy",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewRouter(cfg, newMockSender("smtp", nil), tt.channels)
+
+			assertEqual(t, "targets", renderTargets(r.ResolveMessengerTargets(plainMessage("ops@example.com", "Alert"))), tt.want)
+		})
+	}
+}
+
+func TestRouter_Dispatch_NilDriverIsSkippedSafely(t *testing.T) {
+	smtp := newMockSender("smtp", nil)
+	mocks := newMockChannels("tg", "ntfy", "matrix")
+	r := NewRouter(&config.Config{Routing: opsRouting}, smtp, withNilDrivers(mocks.senders(), "tg", "matrix"))
+
+	err := r.Dispatch(context.Background(), plainMessage("ops@example.com", "Alert"))
+
+	assertEqual(t, "error", err, error(nil))
+	assertEqual(t, "drain", drainRouter(t, r), error(nil))
+	assertEqual(t, "smtp calls", smtp.calls(), 1)
+	for _, name := range slices.Sorted(maps.Keys(mocks)) {
+		want := 1
+		if r.channels[name] == nil {
+			want = 0
+		}
+		assertEqual(t, "calls for "+name, mocks.calls(name), want)
+	}
+}
+
 func TestRouter_Dispatch_RejectsInvalidMessages(t *testing.T) {
-	valid := NewRouter(&config.Config{}, newMockSender("smtp", nil), nil)
+	channels := newMockChannels("tg", "ntfy", "matrix")
+	routed := NewRouter(&config.Config{Routing: opsRouting}, newMockSender("smtp", nil), channels.senders())
 
 	tests := []struct {
 		name    string
@@ -92,10 +140,10 @@ func TestRouter_Dispatch_RejectsInvalidMessages(t *testing.T) {
 		wantErr error
 		want    string
 	}{
-		{name: "nil message", router: valid, msg: nil, wantErr: ErrMissingSMTPRecipients},
-		{name: "no recipients", router: valid, msg: &sender.Message{Subject: "Hello"}, wantErr: ErrMissingSMTPRecipients},
-		{name: "blank recipients only", router: valid, msg: &sender.Message{To: []string{" ", ""}, Subject: "Hello"}, wantErr: ErrMissingSMTPRecipients},
-		{name: "nil smtp sender", router: NewRouter(&config.Config{}, nil, nil), msg: plainMessage("user@example.com", "Hello"), want: "smtp sender is not configured"},
+		{name: "nil message", router: routed, msg: nil, wantErr: ErrMissingSMTPRecipients},
+		{name: "no recipients", router: routed, msg: &sender.Message{Subject: "Hello"}, wantErr: ErrMissingSMTPRecipients},
+		{name: "blank recipients only", router: routed, msg: &sender.Message{To: []string{" ", ""}, Subject: "Hello"}, wantErr: ErrMissingSMTPRecipients},
+		{name: "nil smtp sender", router: NewRouter(&config.Config{Routing: opsRouting}, nil, channels.senders()), msg: plainMessage("user@example.com", "Hello"), want: "smtp sender is not configured"},
 	}
 
 	for _, tt := range tests {
@@ -108,6 +156,12 @@ func TestRouter_Dispatch_RejectsInvalidMessages(t *testing.T) {
 				assertEqual(t, "error", err != nil && strings.Contains(err.Error(), tt.want), true)
 			default:
 				assertEqual(t, "error", err, error(nil))
+			}
+
+			assertEqual(t, "in-flight deliveries", tt.router.inFlightDeliveries(), 0)
+			assertEqual(t, "drain", drainRouter(t, tt.router), error(nil))
+			for _, name := range slices.Sorted(maps.Keys(channels)) {
+				assertEqual(t, "calls for "+name, channels.calls(name), 0)
 			}
 		})
 	}
@@ -167,6 +221,7 @@ func TestRouter_Dispatch_MessengerPayload(t *testing.T) {
 			if err := r.Dispatch(context.Background(), msg); err != nil {
 				t.Fatalf("Dispatch unexpected error: %v", err)
 			}
+			assertEqual(t, "drain", drainRouter(t, r), error(nil))
 
 			assertEqual(t, "smtp calls", smtp.calls(), 1)
 			delivered, attachments := smtp.call(0)
@@ -238,28 +293,64 @@ func TestRouter_Dispatch_RecipientLists(t *testing.T) {
 			if err := r.Dispatch(context.Background(), tt.message()); err != nil {
 				t.Fatalf("Dispatch unexpected error: %v", err)
 			}
+			assertEqual(t, "drain", drainRouter(t, r), error(nil))
 			assertEqual(t, "smtp calls", smtp.calls(), 1)
-			assertEqual(t, "tg calls", channels["tg"].calls(), tt.wantTGCalls)
-			assertEqual(t, "ntfy calls", channels["ntfy"].calls(), 0)
+			assertEqual(t, "tg calls", channels.calls("tg"), tt.wantTGCalls)
+			assertEqual(t, "ntfy calls", channels.calls("ntfy"), 0)
 		})
 	}
 }
 
-func TestRouter_Dispatch_JoinsChannelErrorsInDispatchOrder(t *testing.T) {
+func TestRouter_Dispatch_SMTPFailureStillReachesMessengers(t *testing.T) {
 	smtp := newMockSender("smtp", errors.New("smtp down"))
-	smtp.delay = 5 * time.Millisecond
 	channels := newMockChannels("tg", "ntfy", "matrix")
-	channels.fail("ntfy", errors.New("ntfy down"))
-	channels.fail("matrix", errors.New("matrix down"))
 	r := NewRouter(&config.Config{Routing: opsRouting}, smtp, channels.senders())
 
 	err := r.Dispatch(context.Background(), plainMessage("ops@example.com", "Alert"))
-	want := "sender smtp error: smtp down\nsender matrix error: matrix down\nsender ntfy error: ntfy down"
-	if err == nil || err.Error() != want {
-		t.Fatalf("expected %q, got %v", want, err)
+
+	if err == nil || err.Error() != "sender smtp error: smtp down" {
+		t.Fatalf("expected %q, got %v", "sender smtp error: smtp down", err)
 	}
+	assertEqual(t, "drain", drainRouter(t, r), error(nil))
 	assertEqual(t, "smtp calls", smtp.calls(), 1)
-	assertEqual(t, "tg calls", channels["tg"].calls(), 1)
+	for _, name := range slices.Sorted(maps.Keys(channels)) {
+		assertEqual(t, "calls for "+name, channels.calls(name), 1)
+	}
+}
+
+func TestRouter_Dispatch_MessengerFailureDoesNotAffectResult(t *testing.T) {
+	smtp := newMockSender("smtp", nil)
+	channels := newMockChannels("tg", "ntfy", "matrix")
+	channels.fail("ntfy", errors.New("ntfy down"))
+	r := NewRouter(&config.Config{Routing: opsRouting}, smtp, channels.senders())
+
+	err := r.Dispatch(context.Background(), plainMessage("ops@example.com", "Alert"))
+
+	assertEqual(t, "error", err, error(nil))
+	assertEqual(t, "drain", drainRouter(t, r), error(nil))
+	assertEqual(t, "smtp calls", smtp.calls(), 1)
+	for _, name := range slices.Sorted(maps.Keys(channels)) {
+		assertEqual(t, "calls for "+name, channels.calls(name), 1)
+	}
+}
+
+func TestRouter_Dispatch_ReturnsBeforeMessengersComplete(t *testing.T) {
+	release := make(chan struct{})
+	smtp := newMockSender("smtp", nil)
+	channels := newBlockingChannels(release, "tg")
+	r := NewRouter(&config.Config{Routing: salesRouting}, smtp, channels.senders())
+
+	start := time.Now()
+	err := r.Dispatch(context.Background(), htmlMessage("sales@example.com", "HTML order", "<p>Body</p>"))
+	elapsed := time.Since(start)
+
+	assertEqual(t, "error", err, error(nil))
+	assertEqual(t, "smtp calls", smtp.calls(), 1)
+	assertEqual(t, "prompt return", elapsed < 500*time.Millisecond, true)
+	assertEqual(t, "in-flight deliveries", r.inFlightDeliveries(), 1)
+	close(release)
+	assertEqual(t, "drain", drainRouter(t, r), error(nil))
+	assertEqual(t, "in-flight after drain", r.inFlightDeliveries(), 0)
 }
 
 func TestNewRouter_IgnoresBlankEmails(t *testing.T) {
@@ -271,6 +362,15 @@ func TestNewRouter_IgnoresBlankEmails(t *testing.T) {
 	assertEqual(t, "indexed emails", len(r.emailToGroup), 1)
 }
 
+func TestNewRouter_BackgroundDispatcherDefaults(t *testing.T) {
+	r := NewRouter(nil, nil, nil)
+
+	assertEqual(t, "messenger timeout", r.messengerTimeout, defaultMessengerDeliveryTimeout)
+	assertEqual(t, "draining", r.isDraining(), false)
+	assertEqual(t, "in-flight deliveries", r.inFlightDeliveries(), 0)
+	assertEqual(t, "lifecycle context alive", r.bgCtx.Err(), error(nil))
+}
+
 func TestNewRouter_OwnsChannelMap(t *testing.T) {
 	input := newMockChannels("tg").senders()
 	r := NewRouter(&config.Config{Routing: opsRouting}, newMockSender("smtp", nil), input)
@@ -280,6 +380,7 @@ func TestNewRouter_OwnsChannelMap(t *testing.T) {
 	if err := r.Dispatch(context.Background(), plainMessage("ops@example.com", "Alert")); err != nil {
 		t.Fatalf("Dispatch unexpected error: %v", err)
 	}
+	assertEqual(t, "drain", drainRouter(t, r), error(nil))
 	assertEqual(t, "late sender calls", late.calls(), 0)
 }
 
@@ -292,8 +393,11 @@ func TestRouter_Dispatch_UsesConfiguredChannelNameAndFallbackSMTPName(t *testing
 	r := NewRouter(cfg, smtp, map[string]sender.Sender{"ntfy-orders": driver})
 
 	err := r.Dispatch(context.Background(), plainMessage("orders@example.com", "Order"))
-	want := "sender smtp error: smtp boom\nsender ntfy-orders error: ntfy boom"
-	if err == nil || err.Error() != want {
-		t.Fatalf("expected %q, got %v", want, err)
+
+	if err == nil || err.Error() != "sender smtp error: smtp boom" {
+		t.Fatalf("expected %q, got %v", "sender smtp error: smtp boom", err)
 	}
+	assertEqual(t, "drain", drainRouter(t, r), error(nil))
+	assertEqual(t, "smtp calls", smtp.calls(), 1)
+	assertEqual(t, "channel calls", driver.calls(), 1)
 }

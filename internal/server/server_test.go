@@ -215,17 +215,17 @@ func TestServer_HandleNotify(t *testing.T) {
 			name:       "smtp dispatch error returns bad gateway",
 			body:       `{"to":["admin@smtp-fail.example"],"subject":"Dispatch Error"}`,
 			smtpErr:    errors.New("connection refused"),
+			channelErr: errors.New("channel unavailable"),
 			maxMB:      10,
 			wantStatus: http.StatusBadGateway,
 			wantError:  "dispatch failed",
 		},
 		{
-			name:       "messenger dispatch error returns bad gateway",
+			name:       "messenger dispatch error does not affect the response",
 			body:       `{"to":["admin@channel-fail.example"],"subject":"Channel Error"}`,
 			channelErr: errors.New("channel unavailable"),
 			maxMB:      10,
-			wantStatus: http.StatusBadGateway,
-			wantError:  "dispatch failed",
+			wantStatus: http.StatusOK,
 		},
 	}
 
@@ -262,8 +262,77 @@ func TestServer_HandleNotify(t *testing.T) {
 			}
 			assertEqual(t, "delivered status", payload.Status == "delivered", tt.wantStatus == http.StatusOK)
 			wantDispatches := tt.wantStatus == http.StatusOK || tt.wantStatus == http.StatusBadGateway
+			if wantDispatches {
+				assertEqual(t, "drain", drainRouter(t, r), error(nil))
+			}
 			assertEqual(t, "smtp calls", smtp.calls() > 0, wantDispatches)
 			assertEqual(t, "channel calls", channel.calls() > 0, wantDispatches && !tt.unrouted)
+		})
+	}
+}
+
+func TestServer_HandleNotify_ReturnsBeforeMessengerCompletes(t *testing.T) {
+	release := make(chan struct{})
+	channel := newMockSender("ops-channel", nil)
+	channel.sendFunc = func(ctx context.Context, _ *sender.Message, _ bool) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	cfg := testConfig(0, channelRouting(channel.Name(), "admin@async.example")...)
+	r := router.NewRouter(cfg, newMockSender("smtp", nil), map[string]sender.Sender{channel.Name(): channel})
+	srv := NewServer("", cfg, r, ratelimit.NewLimiter(10, 10))
+
+	start := time.Now()
+	rec := postNotify(srv, "/notify", `{"to":["admin@async.example"],"subject":"Async","body_text":"Body"}`)
+	elapsed := time.Since(start)
+	close(release)
+
+	assertEqual(t, "status", rec.Code, http.StatusOK)
+	assertEqual(t, "delivered status", decodeResponse(t, rec).Status, "delivered")
+	assertEqual(t, "prompt response", elapsed < 500*time.Millisecond, true)
+	assertEqual(t, "drain", drainRouter(t, r), error(nil))
+	assertEqual(t, "channel calls", channel.calls(), 1)
+}
+
+func TestServer_HandleNotify_MessengerFailureIsRedactedInLogs(t *testing.T) {
+	channelName := "ops-channel"
+	marker := "403 Forbidden for chat -1002003004005 via 192.0.2.9"
+	recipient := "victim@alpha.example"
+	tests := []struct {
+		name       string
+		level      slog.Level
+		wantDetail bool
+	}{
+		{name: "warn and error levels hide delivery details", level: slog.LevelWarn},
+		{name: "debug level carries delivery details", level: slog.LevelDebug, wantDetail: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			channel := newMockSender(channelName, errors.New(marker))
+			cfg := testConfig(0, channelRouting(channelName, recipient)...)
+			r := router.NewRouter(cfg, newMockSender("smtp", nil), map[string]sender.Sender{channelName: channel})
+			srv := NewServer("", cfg, r, ratelimit.NewLimiter(10, 10))
+			logs := captureLogs(t, tt.level)
+
+			rec := postNotify(srv, "/notify", `{"to":["`+recipient+`"],"subject":"Notice","body_text":"Body"}`)
+
+			assertEqual(t, "status", rec.Code, http.StatusOK)
+			assertEqual(t, "delivered status", decodeResponse(t, rec).Status, "delivered")
+			assertEqual(t, "drain", drainRouter(t, r), error(nil))
+			assertEqual(t, "channel calls", channel.calls(), 1)
+			failure := logLine(logs.String(), `"msg":"messenger delivery failed"`)
+			assertEqual(t, "failure logged", failure != "", true)
+			assertEqual(t, "channel named", strings.Contains(failure, `"channel":"`+channelName+`"`), true)
+			assertEqual(t, "not classified as timeout", strings.Contains(failure, `"timed_out":false`), true)
+			assertEqual(t, "detail presence", strings.Contains(logs.String(), marker), tt.wantDetail)
+			assertEqual(t, "recipient presence", strings.Contains(logs.String(), recipient), tt.wantDetail)
+			assertEqual(t, "host kept out of failure line", strings.Contains(failure, "192.0.2.9"), false)
+			assertEqual(t, "chat id kept out of failure line", strings.Contains(failure, "-1002003004005"), false)
 		})
 	}
 }

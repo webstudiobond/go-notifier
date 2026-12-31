@@ -113,6 +113,29 @@ func (m *mockServer) Shutdown(_ context.Context) error {
 	return m.shutdownErr
 }
 
+type mockDrainer struct {
+	drainErr  error
+	drainHook func()
+	drained   bool
+}
+
+func (m *mockDrainer) Drain(_ context.Context) error {
+	m.drained = true
+	if m.drainHook != nil {
+		m.drainHook()
+	}
+	return m.drainErr
+}
+
+func newSignalTriggeredServer(cancel context.CancelFunc) serverRunner {
+	return &mockServer{
+		started:      make(chan struct{}),
+		shutdownDone: make(chan struct{}),
+		listenHook:   cancel,
+		listenErr:    http.ErrServerClosed,
+	}
+}
+
 func writeConfigFile(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "notifier_config")
@@ -335,11 +358,14 @@ func TestRunServer(t *testing.T) {
 	tests := []struct {
 		ctxBuilder func() (context.Context, context.CancelFunc)
 		srvBuilder func(cancel context.CancelFunc) serverRunner
+		drainErr   error
 		name       string
 		socketPath string
 		siteName   string
 		errSubstr  string
 		wantErr    bool
+		wantDrain  bool
+		nilDrainer bool
 	}{
 		{
 			name:       "clean stop with ErrServerClosed",
@@ -371,14 +397,8 @@ func TestRunServer(t *testing.T) {
 			socketPath: "/tmp/notify4.sock",
 			siteName:   "Delta Site",
 			ctxBuilder: func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
-			srvBuilder: func(cancel context.CancelFunc) serverRunner {
-				return &mockServer{
-					started:      make(chan struct{}),
-					shutdownDone: make(chan struct{}),
-					listenHook:   cancel,
-					listenErr:    http.ErrServerClosed,
-				}
-			},
+			srvBuilder: newSignalTriggeredServer,
+			wantDrain:  true,
 		},
 		{
 			name:       "graceful shutdown failure returns error",
@@ -396,6 +416,24 @@ func TestRunServer(t *testing.T) {
 			},
 			wantErr:   true,
 			errSubstr: "graceful shutdown failed",
+			wantDrain: true,
+		},
+		{
+			name:       "drain deadline exceeded is not fatal",
+			socketPath: "/tmp/notify6.sock",
+			siteName:   "Zeta Site",
+			ctxBuilder: func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
+			srvBuilder: newSignalTriggeredServer,
+			drainErr:   context.DeadlineExceeded,
+			wantDrain:  true,
+		},
+		{
+			name:       "nil drainer skips draining",
+			socketPath: "/tmp/notify7.sock",
+			siteName:   "Eta Site",
+			ctxBuilder: func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
+			srvBuilder: newSignalTriggeredServer,
+			nilDrainer: true,
 		},
 	}
 
@@ -404,14 +442,49 @@ func TestRunServer(t *testing.T) {
 			ctx, cancel := tt.ctxBuilder()
 			defer cancel()
 
-			err := runServer(ctx, tt.srvBuilder(cancel), tt.socketPath, tt.siteName)
+			d := &mockDrainer{drainErr: tt.drainErr}
+			var active drainer = d
+			if tt.nilDrainer {
+				active = nil
+			}
+
+			err := runServer(ctx, tt.srvBuilder(cancel), active, tt.socketPath, tt.siteName)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("runServer() error = %v, wantErr = %v", err, tt.wantErr)
 			}
 			if tt.errSubstr != "" && (err == nil || !strings.Contains(err.Error(), tt.errSubstr)) {
 				t.Fatalf("expected error containing %q, got %v", tt.errSubstr, err)
 			}
+			if d.drained != tt.wantDrain {
+				t.Fatalf("drained = %v, want %v", d.drained, tt.wantDrain)
+			}
 		})
+	}
+}
+
+func TestRunServer_DrainsAfterShutdownCompletes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runner := newSignalTriggeredServer(cancel)
+	srv, ok := runner.(*mockServer)
+	if !ok {
+		t.Fatalf("expected *mockServer, got %T", runner)
+	}
+	d := &mockDrainer{}
+	d.drainHook = func() {
+		select {
+		case <-srv.shutdownDone:
+		default:
+			t.Error("drain started before the HTTP server finished shutting down")
+		}
+	}
+
+	if err := runServer(ctx, srv, d, "/tmp/notify-drain.sock", "Drain Site"); err != nil {
+		t.Fatalf("runServer() error = %v", err)
+	}
+	if !d.drained {
+		t.Fatal("expected drain to run after shutdown")
 	}
 }
 

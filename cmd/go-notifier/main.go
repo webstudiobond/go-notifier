@@ -25,6 +25,7 @@ import (
 const (
 	healthcheckTimeout = 3 * time.Second
 	shutdownTimeout    = 5 * time.Second
+	drainTimeout       = 3 * time.Second
 )
 
 // Version indicates the binary build version injected via linker flags.
@@ -33,6 +34,10 @@ var Version = "dev"
 type serverRunner interface {
 	ListenAndServe(ctx context.Context) error
 	Shutdown(ctx context.Context) error
+}
+
+type drainer interface {
+	Drain(ctx context.Context) error
 }
 
 func defaultNewServer(socketPath string, cfg *config.Config, r *router.Router, limiter *ratelimit.Limiter) serverRunner {
@@ -181,10 +186,10 @@ func defaultRun(configPath, socketPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return runServer(ctx, srv, socketPath, cfg.SiteName)
+	return runServer(ctx, srv, r, socketPath, cfg.SiteName)
 }
 
-func runServer(ctx context.Context, srv serverRunner, socketPath, siteName string) error {
+func runServer(ctx context.Context, srv serverRunner, d drainer, socketPath, siteName string) error {
 	serverErr := make(chan error, 1)
 	go func() {
 		slog.Info("starting wp-notify daemon", "socket", socketPath, "site", siteName)
@@ -198,14 +203,29 @@ func runServer(ctx context.Context, srv serverRunner, socketPath, siteName strin
 		}
 		return nil
 	case <-ctx.Done():
-		slog.Info("shutting down wp-notify daemon")
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-		defer cancel()
-
-		if sErr := srv.Shutdown(shutdownCtx); sErr != nil {
-			return fmt.Errorf("graceful shutdown failed: %w", sErr)
-		}
-		slog.Info("wp-notify daemon stopped successfully")
-		return nil
+		return shutdownDaemon(ctx, srv, d)
 	}
+}
+
+func shutdownDaemon(ctx context.Context, srv serverRunner, d drainer) error {
+	slog.Info("shutting down wp-notify daemon")
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	sErr := srv.Shutdown(shutdownCtx)
+	cancelShutdown()
+
+	if d != nil {
+		drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
+		dErr := d.Drain(drainCtx)
+		cancelDrain()
+		if dErr != nil {
+			slog.Debug("messenger drain detail", "error", dErr)
+		}
+	}
+
+	if sErr != nil {
+		return fmt.Errorf("graceful shutdown failed: %w", sErr)
+	}
+	slog.Info("wp-notify daemon stopped successfully")
+	return nil
 }

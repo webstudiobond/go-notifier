@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/webstudiobond/go-notifier/internal/config"
+	"github.com/webstudiobond/go-notifier/internal/router"
 	"github.com/webstudiobond/go-notifier/internal/sender"
 )
 
@@ -103,6 +104,22 @@ func captureLogs(t *testing.T, level slog.Level) *bytes.Buffer {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: level})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &buf
+}
+
+func logLine(output, marker string) string {
+	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
+		if strings.Contains(line, marker) {
+			return line
+		}
+	}
+	return ""
+}
+
+func drainRouter(t *testing.T, r *router.Router) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	return r.Drain(ctx)
 }
 
 func socketPathForTest(t *testing.T, name string) string {

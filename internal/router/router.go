@@ -4,7 +4,6 @@ package router
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/webstudiobond/go-notifier/internal/config"
 	"github.com/webstudiobond/go-notifier/internal/sender"
@@ -26,19 +26,31 @@ type MessengerTarget struct {
 	SendAttachments bool
 }
 
-// Router maps incoming email recipients to messenger channels and dispatches messages concurrently.
+// Router maps incoming email recipients to messenger channels; mail goes out synchronously through SMTP while matched
+// messenger channels are handed to a bounded background dispatcher.
 type Router struct {
-	smtpSender   sender.Sender
-	channels     map[string]sender.Sender
-	emailToGroup map[string]*config.RouteGroup
+	smtpSender       sender.Sender
+	channels         map[string]sender.Sender
+	emailToGroup     map[string]*config.RouteGroup
+	bgCtx            context.Context
+	bgCancel         context.CancelFunc
+	messengerTimeout time.Duration
+	inFlight         int
+	mu               sync.Mutex
+	wg               sync.WaitGroup
+	draining         bool
 }
 
 // NewRouter constructs an initialized Router instance indexed by normalized recipient email addresses.
 func NewRouter(cfg *config.Config, smtpSender sender.Sender, channels map[string]sender.Sender) *Router {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Router{
-		smtpSender:   smtpSender,
-		channels:     maps.Clone(channels),
-		emailToGroup: indexRouteGroups(cfg),
+		smtpSender:       smtpSender,
+		channels:         maps.Clone(channels),
+		emailToGroup:     indexRouteGroups(cfg),
+		bgCtx:            bgCtx,
+		bgCancel:         bgCancel,
+		messengerTimeout: defaultMessengerDeliveryTimeout,
 	}
 }
 
@@ -99,7 +111,7 @@ func (r *Router) ResolveMessengerTargets(msg *sender.Message) []MessengerTarget 
 		}
 
 		for _, name := range target.Channels {
-			if _, exists := r.channels[name]; !exists {
+			if r.channels[name] == nil {
 				slog.Debug("skipping unregistered channel", "channel", name)
 				continue
 			}
@@ -124,49 +136,9 @@ func (r *Router) ResolveMessengerTargets(msg *sender.Message) []MessengerTarget 
 	return targets
 }
 
-func hasHTMLAttachment(attachments []sender.Attachment) bool {
-	for _, att := range attachments {
-		if strings.HasSuffix(strings.ToLower(att.Filename), ".html") || strings.EqualFold(att.MIMEType, "text/html") {
-			return true
-		}
-	}
-	return false
-}
-
-func prepareMessengerMessage(msg *sender.Message, sendAttachments bool) *sender.Message {
-	bodyText := msg.BodyText
-	if bodyText == "" && msg.BodyHTML != "" {
-		bodyText = sender.HTMLToPlainText(msg.BodyHTML)
-	}
-
-	res := &sender.Message{
-		To:          slices.Clone(msg.To),
-		CC:          slices.Clone(msg.CC),
-		BCC:         slices.Clone(msg.BCC),
-		Subject:     msg.Subject,
-		BodyText:    bodyText,
-		BodyHTML:    "",
-		Attachments: slices.Clone(msg.Attachments),
-	}
-
-	if sendAttachments && msg.BodyHTML != "" && !hasHTMLAttachment(res.Attachments) {
-		res.Attachments = append(res.Attachments, sender.Attachment{
-			Filename:      "message.html",
-			MIMEType:      "text/html",
-			ContentBase64: base64.StdEncoding.EncodeToString([]byte(msg.BodyHTML)),
-		})
-	}
-	return res
-}
-
-type dispatchJob struct {
-	driver          sender.Sender
-	payload         *sender.Message
-	name            string
-	sendAttachments bool
-}
-
-// Dispatch delivers a message concurrently to the mandatory SMTP sender and all matched messenger channels.
+// Dispatch delivers a message synchronously through SMTP while matched messenger targets are delivered in background.
+// Messengers are best-effort and start alongside SMTP because an order or lead must still reach the operators when the
+// mail relay is down, so they neither delay the caller nor change the result, which reflects the SMTP outcome alone.
 func (r *Router) Dispatch(ctx context.Context, msg *sender.Message) error {
 	if msg == nil || !msg.HasRecipients() {
 		return ErrMissingSMTPRecipients
@@ -175,46 +147,23 @@ func (r *Router) Dispatch(ctx context.Context, msg *sender.Message) error {
 		return errors.New("smtp sender is not configured")
 	}
 
-	targets := r.ResolveMessengerTargets(msg)
-	slog.Debug(
-		"resolved notification targets",
-		"subject", msg.Subject,
-		"messenger_count", len(targets),
-	)
+	r.launchMessengers(r.backgroundContext(ctx), msg)
 
 	smtpName := r.smtpSender.Name()
 	if smtpName == "" {
 		smtpName = "smtp"
 	}
-
-	jobs := make([]dispatchJob, 0, len(targets)+1)
-	jobs = append(jobs, dispatchJob{
-		driver:          r.smtpSender,
-		payload:         msg,
-		name:            smtpName,
-		sendAttachments: true,
-	})
-	for _, target := range targets {
-		jobs = append(jobs, dispatchJob{
-			driver:          r.channels[target.Name],
-			payload:         prepareMessengerMessage(msg, target.SendAttachments),
-			name:            target.Name,
-			sendAttachments: target.SendAttachments,
-		})
+	if err := r.smtpSender.Send(ctx, msg, true); err != nil {
+		slog.Debug("channel delivery failed", "channel", smtpName, "error", err)
+		return fmt.Errorf("sender %s error: %w", smtpName, err)
 	}
+	slog.Debug("channel delivery succeeded", "channel", smtpName)
+	return nil
+}
 
-	errs := make([]error, len(jobs))
-	var wg sync.WaitGroup
-	for i, job := range jobs {
-		wg.Go(func() {
-			if err := job.driver.Send(ctx, job.payload, job.sendAttachments); err != nil {
-				slog.Debug("channel delivery failed", "channel", job.name, "error", err)
-				errs[i] = fmt.Errorf("sender %s error: %w", job.name, err)
-				return
-			}
-			slog.Debug("channel delivery succeeded", "channel", job.name)
-		})
-	}
-	wg.Wait()
-	return errors.Join(errs...)
+// Drain stops admitting new background messenger deliveries and waits for the in-flight ones or until ctx expires.
+// Messenger deliveries outlive the HTTP request that produced them, so a shutting-down daemon has to wait for them
+// instead of exiting mid-delivery; once ctx expires the remaining deliveries are cancelled to keep shutdown bounded.
+func (r *Router) Drain(ctx context.Context) error {
+	return r.drainMessengers(ctx)
 }

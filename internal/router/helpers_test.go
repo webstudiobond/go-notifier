@@ -1,7 +1,9 @@
 package router
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"regexp"
 	"strings"
 	"sync"
@@ -16,8 +18,8 @@ type mockSender struct {
 	name            string
 	err             error
 	received        []*sender.Message
+	sendFunc        func(context.Context, *sender.Message) error
 	attachmentFlags []bool
-	delay           time.Duration
 	mu              sync.Mutex
 }
 
@@ -29,13 +31,17 @@ func (m *mockSender) Name() string {
 	return m.name
 }
 
-func (m *mockSender) Send(_ context.Context, msg *sender.Message, sendAttachments bool) error {
-	time.Sleep(m.delay)
+func (m *mockSender) Send(ctx context.Context, msg *sender.Message, sendAttachments bool) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.received = append(m.received, msg)
 	m.attachmentFlags = append(m.attachmentFlags, sendAttachments)
-	return m.err
+	fn := m.sendFunc
+	err := m.err
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, msg)
+	}
+	return err
 }
 
 func (m *mockSender) calls() int {
@@ -60,6 +66,25 @@ func newMockChannels(names ...string) mockChannels {
 	return channels
 }
 
+func newHookedChannels(hook func(context.Context, *sender.Message) error, names ...string) mockChannels {
+	channels := newMockChannels(names...)
+	for _, mock := range channels {
+		mock.sendFunc = hook
+	}
+	return channels
+}
+
+func newBlockingChannels(release <-chan struct{}, names ...string) mockChannels {
+	return newHookedChannels(func(ctx context.Context, _ *sender.Message) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, names...)
+}
+
 func (c mockChannels) senders() map[string]sender.Sender {
 	senders := make(map[string]sender.Sender, len(c))
 	for name, mock := range c {
@@ -70,6 +95,25 @@ func (c mockChannels) senders() map[string]sender.Sender {
 
 func (c mockChannels) fail(name string, err error) {
 	c[name].err = err
+}
+
+func (c mockChannels) calls(name string) int {
+	return c[name].calls()
+}
+
+func withNilDrivers(senders map[string]sender.Sender, names ...string) map[string]sender.Sender {
+	for _, name := range names {
+		senders[name] = nil
+	}
+	return senders
+}
+
+func freshContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), time.Second)
+}
+
+func expiredContext() (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 }
 
 func subjectRule(pattern string, attachments bool, channels ...string) config.SubjectRule {
@@ -102,6 +146,43 @@ func renderTargets(targets []MessengerTarget) string {
 		parts = append(parts, target.Name)
 	}
 	return strings.Join(parts, " ")
+}
+
+func captureLogs(t *testing.T, level slog.Level) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: level})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+func logLine(output, marker string) string {
+	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
+		if strings.Contains(line, marker) {
+			return line
+		}
+	}
+	return ""
+}
+
+func drainRouter(t *testing.T, r *Router) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	return r.Drain(ctx)
+}
+
+func (r *Router) inFlightDeliveries() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inFlight
+}
+
+func (r *Router) isDraining() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.draining
 }
 
 func assertEqual[T comparable](t *testing.T, name string, got, want T) {
